@@ -1,0 +1,975 @@
+import AppKit
+import SwiftUI
+
+// MARK: - Preferences
+
+enum DesktopGlassStyle: String, CaseIterable {
+    case clear
+    case regular
+
+    var title: String {
+        switch self {
+        case .clear: return "通透液态玻璃（Clear）"
+        case .regular: return "标准液态玻璃（Regular）"
+        }
+    }
+}
+
+enum DesktopWidgetSize: String, CaseIterable {
+    case large
+    case medium
+
+    var title: String {
+        switch self {
+        case .large: return "大号 · 全节点"
+        case .medium: return "中号 · 2×2 核心"
+        }
+    }
+
+    func cgSize(nodeCount: Int, quotaCount: Int) -> CGSize {
+        switch self {
+        case .medium:
+            return CGSize(width: 352, height: quotaCount > 0 ? 174 : 154)
+        case .large:
+            let rows = max(1, min(nodeCount, 12))
+            let base: CGFloat = 58
+            let rowHeight: CGFloat = 37.5
+            let quotaExtra: CGFloat = quotaCount > 0 ? (8 + CGFloat(quotaCount) * 26) : 0
+            let height = min(max(base + CGFloat(rows) * rowHeight + quotaExtra, 150), 620)
+            return CGSize(width: 352, height: height)
+        }
+    }
+}
+
+private enum DesktopPrefs {
+    private static let d = UserDefaults.standard
+    private static let keyOriginX = "glassmonitor.desktop.originX"
+    private static let keyOriginY = "glassmonitor.desktop.originY"
+    private static let keyHasOrigin = "glassmonitor.desktop.hasOrigin"
+    private static let keyGlassStyle = "glassmonitor.desktop.glassStyle"
+    private static let keyWidgetSize = "glassmonitor.desktop.widgetSize"
+    private static let keyLocked = "glassmonitor.desktop.locked"
+
+    static var savedOrigin: CGPoint? {
+        get {
+            guard d.bool(forKey: keyHasOrigin) else { return nil }
+            return CGPoint(x: d.double(forKey: keyOriginX), y: d.double(forKey: keyOriginY))
+        }
+        set {
+            if let pt = newValue {
+                d.set(pt.x, forKey: keyOriginX)
+                d.set(pt.y, forKey: keyOriginY)
+                d.set(true, forKey: keyHasOrigin)
+            } else {
+                d.set(false, forKey: keyHasOrigin)
+            }
+        }
+    }
+
+    static var glassStyle: DesktopGlassStyle {
+        get { DesktopGlassStyle(rawValue: d.string(forKey: keyGlassStyle) ?? "") ?? .clear }
+        set { d.set(newValue.rawValue, forKey: keyGlassStyle) }
+    }
+
+    static var widgetSize: DesktopWidgetSize {
+        get { DesktopWidgetSize(rawValue: d.string(forKey: keyWidgetSize) ?? "") ?? .large }
+        set { d.set(newValue.rawValue, forKey: keyWidgetSize) }
+    }
+
+    static var isLocked: Bool {
+        get { d.bool(forKey: keyLocked) }
+        set { d.set(newValue, forKey: keyLocked) }
+    }
+}
+
+// MARK: - ViewModel (Low-Frequency Timer + Screen-Lock Vault Lock + Coalesced Sleep/Wake)
+
+@MainActor
+final class GlassMonitorViewModel: ObservableObject {
+    @Published var servers: [ServerConfig]
+    @Published var settings: AppSettings
+    @Published var snapshot: MonitorSnapshot
+    @Published var widgetSize: DesktopWidgetSize = DesktopPrefs.widgetSize
+    @Published var glassStyle: DesktopGlassStyle = DesktopPrefs.glassStyle
+    @Published var isLocked: Bool = DesktopPrefs.isLocked
+    @Published var isRefreshing: Bool = false
+    @Published var refreshCounter: Int = 0
+
+    var onSnapshotUpdated: (() -> Void)?
+    var onVaultLocked: (() -> Void)?
+    var onOnboardingCandidatesReady: (([DiscoveredSSHHostCandidate]) -> Void)?
+
+    private var timer: DispatchSourceTimer?
+    private var refreshTask: Task<Void, Never>?
+    private var isScreenLocked: Bool = false
+    private var isDisplayAsleep: Bool = false
+    private let lifecycleQueue = DispatchQueue(label: "com.uplayyou.glassmonitor.lifecycle")
+
+    private var isPausedForSleepOrLock: Bool {
+        isScreenLocked || isDisplayAsleep
+    }
+
+    init() {
+        let loadedServers = MonitorDatabase.shared.loadServers()
+        let loadedSettings = MonitorDatabase.shared.loadSettings()
+        self.servers = loadedServers
+        self.settings = loadedSettings
+
+        if loadedServers.filter(\.enabled).isEmpty {
+            self.snapshot = DemoSnapshotFactory.makeDemoSnapshot()
+        } else {
+            self.snapshot = MonitorDatabase.shared.loadCachedSnapshot()
+                ?? DemoSnapshotFactory.makeDemoSnapshot()
+        }
+
+        setupLifecycleObservers()
+        rescheduleTimer()
+    }
+
+    func startAfterLaunch() {
+        if !MonitorDatabase.shared.hasCompletedInitialSSHConfigBootstrap() {
+            let initialServers = servers
+            let initialSettings = settings
+            if initialServers.isEmpty {
+                // Fresh first launch: scan ~/.ssh/config once and present interactive selection onboarding!
+                Task { [weak self] in
+                    guard let self else { return }
+                    let candidates = await Task.detached(priority: .userInitiated) {
+                        await SSHKeyMigrator.discoverCandidatesFromUserSSHConfig()
+                    }.value
+                    if !candidates.isEmpty, let present = self.onOnboardingCandidatesReady {
+                        present(candidates)
+                    } else {
+                        try? MonitorDatabase.shared.markInitialSSHConfigBootstrapCompleted()
+                        _ = try? MonitorDatabase.shared.writeManagedSSHConfigFile(for: [])
+                        self.refreshNow()
+                    }
+                }
+            } else {
+                // Upgrading an existing DB: resolve concrete fields into SQLite + managed ssh_config once.
+                Task { [weak self] in
+                    guard let self else { return }
+                    let report = await Task.detached(priority: .userInitiated) {
+                        await SSHKeyMigrator.bootstrapAndMigrateFromUserSSHConfig(existingServers: initialServers)
+                    }.value
+                    do {
+                        try MonitorDatabase.shared.saveSettingsAndServers(settings: initialSettings, servers: report.servers)
+                        try MonitorDatabase.shared.markInitialSSHConfigBootstrapCompleted()
+                        self.servers = report.servers
+                    } catch {
+                        fputs("[GlassMonitor] Initial ~/.ssh/config bootstrap error: \(error.localizedDescription)\n", stderr)
+                    }
+                    self.refreshNow()
+                }
+            }
+        } else {
+            _ = try? MonitorDatabase.shared.writeManagedSSHConfigFile(for: servers)
+            refreshNow()
+        }
+    }
+
+    deinit {
+        timer?.cancel()
+    }
+
+    func applyUpdated(servers: [ServerConfig], settings: AppSettings) {
+        self.servers = servers
+        self.settings = settings
+        rescheduleTimer()
+        refreshNow()
+    }
+
+    func setRefreshInterval(_ interval: RefreshInterval) {
+        settings.refreshInterval = interval
+        try? MonitorDatabase.shared.saveSettings(settings)
+        rescheduleTimer()
+    }
+
+    /// Lock vault immediately on screen lock, session switch, or sleep (R-03: cancels in-flight refresh & blocks decryption).
+    func lockVaultAndPause(screenLocked: Bool? = nil, displayAsleep: Bool? = nil) {
+        if let sl = screenLocked { isScreenLocked = sl }
+        if let da = displayAsleep { isDisplayAsleep = da }
+
+        VaultCrypto.shared.lockVault()
+        refreshTask?.cancel()
+        refreshTask = nil
+        isRefreshing = false
+        timer?.cancel()
+        timer = nil
+        onVaultLocked?()
+
+        lifecycleQueue.async {
+            PrivateSSHAgent.shared.clearAllIdentities()
+            SSHTelemetryClient.shared.teardownAllControlMasters()
+        }
+    }
+
+    /// Resume ONLY when both screen is unlocked AND display is awake (prevents pre-unlock wake from unlocking vault, R-03).
+    func handleWakeOrUnlock(screenUnlocked: Bool = false, displayAwake: Bool = false) {
+        if screenUnlocked { isScreenLocked = false }
+        if displayAwake { isDisplayAsleep = false }
+        guard !isPausedForSleepOrLock else { return }
+
+        lifecycleQueue.async { [weak self] in
+            SSHTelemetryClient.shared.teardownAllControlMasters()
+            Task { @MainActor [weak self] in
+                guard let self, !self.isPausedForSleepOrLock else { return }
+                VaultCrypto.shared.unlockVault()
+                self.rescheduleTimer()
+                self.refreshNow()
+            }
+        }
+    }
+
+    func refreshNow() {
+        guard !isRefreshing, !isPausedForSleepOrLock, !VaultCrypto.shared.isVaultLocked else { return }
+        isRefreshing = true
+        refreshCounter += 1
+        let curServers = servers
+        let curSettings = settings
+        let count = refreshCounter
+
+        refreshTask?.cancel()
+        refreshTask = Task { [weak self] in
+            let latest = await SSHTelemetryClient.shared.fetchSnapshot(
+                servers: curServers,
+                settings: curSettings,
+                refreshCount: count
+            )
+            guard let self, !Task.isCancelled, !self.isPausedForSleepOrLock else { return }
+            self.snapshot = latest
+            self.isRefreshing = false
+            self.onSnapshotUpdated?()
+        }
+    }
+
+    private func rescheduleTimer() {
+        timer?.cancel()
+        timer = nil
+        guard !isPausedForSleepOrLock else { return }
+
+        let intervalSec = max(300, settings.refreshInterval.rawValue * 60)
+        let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        t.schedule(
+            deadline: .now() + .seconds(intervalSec),
+            repeating: .seconds(intervalSec),
+            leeway: .seconds(30)
+        )
+        t.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isPausedForSleepOrLock else { return }
+                self.refreshNow()
+            }
+        }
+        t.resume()
+        self.timer = t
+    }
+
+    private func setupLifecycleObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        let onSleep: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.lockVaultAndPause(displayAsleep: true)
+            }
+        }
+        let onLock: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.lockVaultAndPause(screenLocked: true)
+            }
+        }
+        let onWake: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleWakeOrUnlock(displayAwake: true)
+            }
+        }
+        let onUnlock: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleWakeOrUnlock(screenUnlocked: true)
+            }
+        }
+
+        nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main, using: onSleep)
+        nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main, using: onSleep)
+        nc.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main, using: onLock)
+
+        nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main, using: onWake)
+        nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main, using: onWake)
+        nc.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main, using: onUnlock)
+
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main, using: onLock)
+        dnc.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main, using: onUnlock)
+    }
+}
+
+// MARK: - Pointer Tracking State
+
+@MainActor
+final class PointerTrackerState: ObservableObject {
+    @Published var location: CGPoint? = nil
+    @Published var isRefreshHovered: Bool = false
+}
+
+private final class PointerTrackingContainerView: NSView {
+    private var trackingArea: NSTrackingArea?
+    var onPointerChange: ((CGPoint?) -> Void)?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    private func swiftUIPoint(from event: NSEvent) -> CGPoint {
+        let local = convert(event.locationInWindow, from: nil)
+        return CGPoint(x: local.x, y: bounds.height - local.y)
+    }
+
+    override func mouseEntered(with event: NSEvent) { onPointerChange?(swiftUIPoint(from: event)) }
+    override func mouseMoved(with event: NSEvent) { onPointerChange?(swiftUIPoint(from: event)) }
+    override func mouseExited(with event: NSEvent) { onPointerChange?(nil) }
+}
+
+// MARK: - SwiftUI Card Content
+
+private struct DesktopCardRootView: View {
+    @ObservedObject var vm: GlassMonitorViewModel
+    @ObservedObject var pointerState: PointerTrackerState
+    let onOpenSettings: () -> Void
+    let onChangeGlassStyle: (DesktopGlassStyle) -> Void
+    let onChangeSize: (DesktopWidgetSize) -> Void
+    let onToggleLock: () -> Void
+    let onResetPosition: () -> Void
+
+    var body: some View {
+        Group {
+            switch vm.widgetSize {
+            case .medium:
+                GlassMediumMonitorView(snapshot: vm.snapshot) { refreshButton }
+            case .large:
+                GlassLargeMonitorView(snapshot: vm.snapshot) { refreshButton }
+            }
+        }
+        .coordinateSpace(name: "glassCard")
+        .environment(\.glassPointerLocation, pointerState.location)
+        .overlay {
+            GeometryReader { geo in
+                if let pt = pointerState.location, geo.size.width > 0, geo.size.height > 0 {
+                    let center = UnitPoint(x: pt.x / geo.size.width, y: pt.y / geo.size.height)
+                    RoundedRectangle(cornerRadius: 28, style: .continuous)
+                        .strokeBorder(
+                            RadialGradient(
+                                colors: [
+                                    Color.white.opacity(0.68),
+                                    Color.white.opacity(0.22),
+                                    Color.clear
+                                ],
+                                center: center,
+                                startRadius: 0,
+                                endRadius: 155
+                            ),
+                            lineWidth: 1.25
+                        )
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .contextMenu {
+            Button("立即刷新") { vm.refreshNow() }
+            Button("管理主机与密钥库...") { onOpenSettings() }
+            Divider()
+            Menu("液态玻璃风格") {
+                ForEach(DesktopGlassStyle.allCases, id: \.rawValue) { style in
+                    Button { onChangeGlassStyle(style) } label: {
+                        if vm.glassStyle == style { Label(style.title, systemImage: "checkmark") }
+                        else { Text(style.title) }
+                    }
+                }
+            }
+            Menu("贴片尺寸") {
+                ForEach(DesktopWidgetSize.allCases, id: \.rawValue) { sz in
+                    Button { onChangeSize(sz) } label: {
+                        if vm.widgetSize == sz { Label(sz.title, systemImage: "checkmark") }
+                        else { Text(sz.title) }
+                    }
+                }
+            }
+            Menu("低频自动刷新周期") {
+                ForEach(RefreshInterval.allCases) { interval in
+                    Button { vm.setRefreshInterval(interval) } label: {
+                        if vm.settings.refreshInterval == interval { Label(interval.displayName, systemImage: "checkmark") }
+                        else { Text(interval.displayName) }
+                    }
+                }
+            }
+            Divider()
+            Button(vm.isLocked ? "解锁拖动位置" : "锁定当前位置") { onToggleLock() }
+            Button("重置到右上角") { onResetPosition() }
+            Divider()
+            Button("退出节点监控") { NSApp.terminate(nil) }
+        }
+    }
+
+    @ViewBuilder
+    private var refreshButton: some View {
+        if #available(macOS 26.0, *) {
+            Button { vm.refreshNow() } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .offset(y: -0.9)
+                    .symbolEffect(.rotate, value: vm.refreshCounter)
+                    .frame(width: 16, height: 16)
+            }
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .controlSize(.small)
+            .overlay {
+                GeometryReader { geo in
+                    let frame = geo.frame(in: .named("glassCard"))
+                    let localPt = pointerState.location.map { CGPoint(x: $0.x - frame.minX, y: $0.y - frame.minY) }
+                    if let lp = localPt,
+                       frame.width > 0, frame.height > 0,
+                       lp.x > -48 && lp.x < frame.width + 48 && lp.y > -48 && lp.y < frame.height + 48 {
+                        let center = UnitPoint(x: lp.x / frame.width, y: lp.y / frame.height)
+                        Circle()
+                            .strokeBorder(
+                                RadialGradient(
+                                    colors: [
+                                        Color.white.opacity(pointerState.isRefreshHovered ? 0.85 : 0.45),
+                                        Color.white.opacity(pointerState.isRefreshHovered ? 0.25 : 0.08),
+                                        Color.clear
+                                    ],
+                                    center: center,
+                                    startRadius: 0,
+                                    endRadius: 28
+                                ),
+                                lineWidth: pointerState.isRefreshHovered ? 1.15 : 0.85
+                            )
+                            .allowsHitTesting(false)
+                    }
+                }
+            }
+            .scaleEffect(pointerState.isRefreshHovered ? 1.07 : 1.0)
+            .animation(.spring(response: 0.22, dampingFraction: 0.65), value: pointerState.isRefreshHovered)
+            .onHover { pointerState.isRefreshHovered = $0 }
+            .disabled(vm.isRefreshing)
+        } else {
+            Button { vm.refreshNow() } label: {
+                RefreshIconFallbackLabel().opacity(vm.isRefreshing ? 0.45 : 1.0)
+            }
+            .buttonStyle(.plain)
+            .disabled(vm.isRefreshing)
+        }
+    }
+}
+
+// MARK: - App Controller
+
+private final class DesktopGlassPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let vm = GlassMonitorViewModel()
+    private let pointerState = PointerTrackerState()
+    private var panel: DesktopGlassPanel?
+    private var glassViewRef: NSView?
+    private var statusItem: NSStatusItem?
+    private var settingsWindow: NSWindow?
+    private var settingsEditor: SettingsEditorViewModel?
+    private var onboardingWindow: NSWindow?
+    private var onboardingVM: OnboardingImportViewModel?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        vm.onSnapshotUpdated = { [weak self] in
+            self?.syncPanelSizeToContent(animated: true)
+            self?.rebuildMenu()
+        }
+        vm.onVaultLocked = { [weak self] in
+            self?.settingsEditor?.clearSensitiveState()
+        }
+        vm.onOnboardingCandidatesReady = { [weak self] candidates in
+            self?.presentOnboardingWindow(candidates: candidates)
+        }
+        setupPanel()
+        setupStatusBarItem()
+        vm.startAfterLaunch()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        settingsEditor?.clearSensitiveState()
+        VaultCrypto.shared.clearCachedKey()
+        SSHTelemetryClient.shared.teardownAllControlMasters()
+        PrivateSSHAgent.shared.shutdown()
+        SecureFS.cleanupInstanceRuntimeDirectory()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    private func currentTargetSize() -> CGSize {
+        vm.widgetSize.cgSize(nodeCount: vm.snapshot.nodes.count, quotaCount: vm.snapshot.quotas.count)
+    }
+
+    private func defaultOrigin(for size: CGSize) -> CGPoint {
+        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        return CGPoint(x: visible.maxX - size.width - 24, y: visible.maxY - size.height - 24)
+    }
+
+    private func setupPanel() {
+        let size = currentTargetSize()
+        let origin = DesktopPrefs.savedOrigin ?? defaultOrigin(for: size)
+        let p = DesktopGlassPanel(
+            contentRect: NSRect(origin: origin, size: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+        p.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.appearance = NSAppearance(named: .darkAqua)
+        p.hasShadow = false
+        p.acceptsMouseMovedEvents = true
+        p.isMovableByWindowBackground = !vm.isLocked
+        p.delegate = self
+
+        self.panel = p
+        rebuildGlassContent()
+        p.orderFront(nil)
+    }
+
+    private func rebuildGlassContent() {
+        guard let panel else { return }
+        let bounds = NSRect(origin: .zero, size: panel.frame.size)
+        let rootView = DesktopCardRootView(
+            vm: vm,
+            pointerState: pointerState,
+            onOpenSettings: { [weak self] in self?.openSettingsWindow() },
+            onChangeGlassStyle: { [weak self] in self?.applyGlassStyle($0) },
+            onChangeSize: { [weak self] in self?.applySize($0) },
+            onToggleLock: { [weak self] in self?.toggleLock() },
+            onResetPosition: { [weak self] in self?.resetPosition() }
+        )
+
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.frame = bounds
+        hosting.autoresizingMask = [.width, .height]
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+
+        let container = PointerTrackingContainerView(frame: bounds)
+        container.autoresizingMask = [.width, .height]
+        container.wantsLayer = true
+        container.layer?.backgroundColor = NSColor.clear.cgColor
+        container.onPointerChange = { [weak self] pt in self?.pointerState.location = pt }
+
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: bounds)
+            glass.autoresizingMask = [.width, .height]
+            glass.cornerRadius = 28
+            glass.style = (vm.glassStyle == .clear) ? .clear : .regular
+            glass.tintColor = nil
+            if #available(macOS 27.0, *) { glass.effectIsInteractive = false }
+            glass.contentView = hosting
+            container.addSubview(glass)
+            self.glassViewRef = glass
+        } else {
+            let vfx = NSVisualEffectView(frame: bounds)
+            vfx.autoresizingMask = [.width, .height]
+            vfx.blendingMode = .behindWindow
+            vfx.material = .hudWindow
+            vfx.state = .active
+            vfx.wantsLayer = true
+            vfx.layer?.cornerRadius = 28
+            vfx.layer?.masksToBounds = true
+            vfx.addSubview(hosting)
+            container.addSubview(vfx)
+            self.glassViewRef = vfx
+        }
+        panel.contentView = container
+    }
+
+    private func syncPanelSizeToContent(animated: Bool) {
+        guard let panel else { return }
+        let target = currentTargetSize()
+        let old = panel.frame
+        if abs(old.width - target.width) < 1 && abs(old.height - target.height) < 1 { return }
+        let newOrigin = CGPoint(x: old.origin.x, y: old.maxY - target.height)
+        panel.setFrame(NSRect(origin: newOrigin, size: target), display: true, animate: animated)
+        DesktopPrefs.savedOrigin = newOrigin
+    }
+
+    private func applyGlassStyle(_ style: DesktopGlassStyle) {
+        vm.glassStyle = style
+        DesktopPrefs.glassStyle = style
+        if #available(macOS 26.0, *), let glass = glassViewRef as? NSGlassEffectView {
+            glass.style = (style == .clear) ? .clear : .regular
+        } else {
+            rebuildGlassContent()
+        }
+        rebuildMenu()
+    }
+
+    private func applySize(_ sz: DesktopWidgetSize) {
+        vm.widgetSize = sz
+        DesktopPrefs.widgetSize = sz
+        syncPanelSizeToContent(animated: true)
+        rebuildMenu()
+    }
+
+    private func toggleLock() {
+        vm.isLocked.toggle()
+        DesktopPrefs.isLocked = vm.isLocked
+        panel?.isMovableByWindowBackground = !vm.isLocked
+        rebuildMenu()
+    }
+
+    private func resetPosition() {
+        guard let panel else { return }
+        let origin = defaultOrigin(for: panel.frame.size)
+        panel.setFrameOrigin(origin)
+        DesktopPrefs.savedOrigin = origin
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        if let win = notification.object as? NSWindow, win === panel {
+            DesktopPrefs.savedOrigin = win.frame.origin
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let win = notification.object as? NSWindow, win === settingsWindow {
+            settingsEditor?.isWindowVisible = false
+            settingsEditor?.clearSensitiveState()
+        } else if let win = notification.object as? NSWindow, win === onboardingWindow {
+            onboardingWindow = nil
+            onboardingVM = nil
+            if !MonitorDatabase.shared.hasCompletedInitialSSHConfigBootstrap() {
+                try? MonitorDatabase.shared.markInitialSSHConfigBootstrapCompleted()
+                _ = try? MonitorDatabase.shared.writeManagedSSHConfigFile(for: vm.servers)
+                vm.refreshNow()
+            }
+        }
+    }
+
+    private func installFrostedContent<V: View>(_ rootView: V, in window: NSWindow) {
+        let contentBounds = window.contentRect(forFrameRect: window.frame)
+        let vfx = NSVisualEffectView(frame: NSRect(origin: .zero, size: contentBounds.size))
+        vfx.material = .hudWindow
+        vfx.blendingMode = .behindWindow
+        vfx.state = .active
+        vfx.autoresizingMask = [.width, .height]
+        window.contentView = vfx
+
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.translatesAutoresizingMaskIntoConstraints = false
+        hosting.sizingOptions = []
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        vfx.addSubview(hosting)
+
+        if let guide = window.contentLayoutGuide as? NSLayoutGuide {
+            NSLayoutConstraint.activate([
+                hosting.topAnchor.constraint(equalTo: guide.topAnchor),
+                hosting.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+                hosting.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+                hosting.bottomAnchor.constraint(equalTo: guide.bottomAnchor)
+            ])
+        } else {
+            NSLayoutConstraint.activate([
+                hosting.topAnchor.constraint(equalTo: vfx.safeAreaLayoutGuide.topAnchor),
+                hosting.leadingAnchor.constraint(equalTo: vfx.leadingAnchor),
+                hosting.trailingAnchor.constraint(equalTo: vfx.trailingAnchor),
+                hosting.bottomAnchor.constraint(equalTo: vfx.bottomAnchor)
+            ])
+        }
+    }
+
+    private func presentOnboardingWindow(candidates: [DiscoveredSSHHostCandidate]) {
+        if let existing = onboardingWindow {
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let obVM = OnboardingImportViewModel(
+            candidates: candidates,
+            existingHostKeys: [],
+            isFirstLaunch: true,
+            onConfirm: { [weak self] selectedItems, migrateKeys, importFingerprints, openSettingsAfter in
+                guard let self else { return }
+                let curSettings = self.vm.settings
+                var ordered = selectedItems.map(\.server)
+                for i in ordered.indices {
+                    ordered[i].sortOrder = i
+                    ordered[i].isCore = i < 4
+                }
+                let candidateFPs = selectedItems.compactMap(\.detectedFingerprint)
+                let snapshotList = ordered
+                Task { [weak self] in
+                    guard let self else { return }
+                    let finalServers: [ServerConfig]
+                    var newlyImportedKeys = 0
+                    var linkedServers = 0
+                    if migrateKeys {
+                        let report = await Task.detached(priority: .userInitiated) {
+                            await SSHKeyMigrator.migrateKeysForServers(snapshotList)
+                        }.value
+                        finalServers = report.servers
+                        newlyImportedKeys = report.newlyImportedKeys
+                        linkedServers = report.linkedServers
+                    } else {
+                        finalServers = snapshotList
+                    }
+
+                    var importedFPs = 0
+                    do {
+                        try MonitorDatabase.shared.saveSettingsAndServers(settings: curSettings, servers: finalServers)
+                        if importFingerprints && !candidateFPs.isEmpty {
+                            importedFPs = try await Task.detached(priority: .userInitiated) {
+                                try SSHKeyMigrator.importKnownHostsFingerprints(candidateFPs)
+                            }.value
+                        }
+                        try MonitorDatabase.shared.markInitialSSHConfigBootstrapCompleted()
+                    } catch {
+                        self.onboardingVM?.isBusy = false
+                        self.onboardingVM?.statusText = "保存失败：\(error.localizedDescription)"
+                        return
+                    }
+
+                    self.onboardingWindow?.close()
+                    self.onboardingWindow = nil
+                    self.onboardingVM = nil
+
+                    self.vm.applyUpdated(servers: finalServers, settings: curSettings)
+                    self.rebuildMenu()
+
+                    if openSettingsAfter {
+                        self.openSettingsWindow()
+                        self.settingsEditor?.statusMessage = "已导入 \(finalServers.count) 台主机、加密迁移 \(newlyImportedKeys) 把私钥（关联 \(linkedServers) 台）、导入 \(importedFPs) 条 ED25519 指纹"
+                    }
+                }
+            },
+            onCancel: { [weak self] in
+                guard let self else { return }
+                try? MonitorDatabase.shared.markInitialSSHConfigBootstrapCompleted()
+                _ = try? MonitorDatabase.shared.writeManagedSSHConfigFile(for: self.vm.servers)
+                self.onboardingWindow?.close()
+                self.onboardingWindow = nil
+                self.onboardingVM = nil
+                self.vm.refreshNow()
+            }
+        )
+        self.onboardingVM = obVM
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 580, height: 540),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "Glass Monitor · 首次启动引导"
+        win.titlebarAppearsTransparent = true
+        win.isOpaque = false
+        win.backgroundColor = .clear
+        win.minSize = NSSize(width: 560, height: 500)
+        win.center()
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        installFrostedContent(OnboardingImportView(vm: obVM), in: win)
+        self.onboardingWindow = win
+
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        if let win = notification.object as? NSWindow, win === settingsWindow {
+            settingsEditor?.handleWindowResignKey()
+        }
+    }
+
+    private func openSettingsWindow() {
+        if let existing = settingsWindow {
+            settingsEditor?.reloadFromDatabase()
+            settingsEditor?.isWindowVisible = true
+            NSApp.activate(ignoringOtherApps: true)
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let editor = SettingsEditorViewModel(
+            servers: MonitorDatabase.shared.loadServers(),
+            settings: MonitorDatabase.shared.loadSettings()
+        ) { [weak self] servers, settings in
+            self?.vm.applyUpdated(servers: servers, settings: settings)
+            self?.rebuildMenu()
+        }
+        editor.isWindowVisible = true
+        editor.onBringWindowToFront = { [weak self] in
+            NSApp.activate(ignoringOtherApps: true)
+            self?.settingsWindow?.makeKeyAndOrderFront(nil)
+        }
+        self.settingsEditor = editor
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 880, height: 640),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "Glass Monitor · 主机与加密密钥库"
+        win.titlebarAppearsTransparent = true
+        win.isOpaque = false
+        win.backgroundColor = .clear
+        win.minSize = NSSize(width: 860, height: 610)
+        win.center()
+        win.isReleasedWhenClosed = false
+        win.hidesOnDeactivate = false
+        win.delegate = self
+        installFrostedContent(SettingsRootView(editor: editor), in: win)
+        self.settingsWindow = win
+
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+    }
+
+    private func setupStatusBarItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let btn = item.button {
+            let img = NSImage(systemSymbolName: "server.rack", accessibilityDescription: "Glass Monitor")
+            img?.isTemplate = true
+            btn.image = img
+            btn.toolTip = "Glass Monitor（公开版）"
+        }
+        self.statusItem = item
+        rebuildMenu()
+    }
+
+    private func rebuildMenu() {
+        let menu = NSMenu()
+        let refreshItem = NSMenuItem(title: "立即刷新", action: #selector(menuRefresh), keyEquivalent: "r")
+        refreshItem.target = self
+        menu.addItem(refreshItem)
+
+        let settingsItem = NSMenuItem(title: "管理主机与密钥库...", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+        menu.addItem(.separator())
+
+        for style in DesktopGlassStyle.allCases {
+            let it = NSMenuItem(title: style.title, action: #selector(menuSelectGlass(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = style.rawValue
+            it.state = (vm.glassStyle == style) ? .on : .off
+            menu.addItem(it)
+        }
+        menu.addItem(.separator())
+
+        for sz in DesktopWidgetSize.allCases {
+            let it = NSMenuItem(title: sz.title, action: #selector(menuSelectSize(_:)), keyEquivalent: "")
+            it.target = self
+            it.representedObject = sz.rawValue
+            it.state = (vm.widgetSize == sz) ? .on : .off
+            menu.addItem(it)
+        }
+        menu.addItem(.separator())
+
+        for interval in RefreshInterval.allCases {
+            let it = NSMenuItem(title: "每 \(interval.displayName) 自动刷新", action: #selector(menuSelectInterval(_:)), keyEquivalent: "")
+            it.target = self
+            it.tag = interval.rawValue
+            it.state = (vm.settings.refreshInterval == interval) ? .on : .off
+            menu.addItem(it)
+        }
+        menu.addItem(.separator())
+
+        let lockItem = NSMenuItem(title: vm.isLocked ? "解锁拖动位置" : "锁定当前位置", action: #selector(menuToggleLock), keyEquivalent: "")
+        lockItem.target = self
+        menu.addItem(lockItem)
+
+        let resetItem = NSMenuItem(title: "重置到桌面右上角", action: #selector(menuResetPos), keyEquivalent: "")
+        resetItem.target = self
+        menu.addItem(resetItem)
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "退出节点监控", action: #selector(menuQuit), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem?.menu = menu
+    }
+
+    @objc private func menuRefresh() { vm.refreshNow() }
+    @objc private func menuOpenSettings() { openSettingsWindow() }
+    @objc private func menuToggleLock() { toggleLock() }
+    @objc private func menuResetPos() { resetPosition() }
+    @objc private func menuQuit() { NSApp.terminate(nil) }
+
+    @objc private func menuSelectGlass(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let style = DesktopGlassStyle(rawValue: raw) {
+            applyGlassStyle(style)
+        }
+    }
+
+    @objc private func menuSelectSize(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let sz = DesktopWidgetSize(rawValue: raw) {
+            applySize(sz)
+        }
+    }
+
+    @objc private func menuSelectInterval(_ sender: NSMenuItem) {
+        if let interval = RefreshInterval(rawValue: sender.tag) {
+            vm.setRefreshInterval(interval)
+            rebuildMenu()
+        }
+    }
+}
+
+@main
+enum GlassMonitorMain {
+    static func main() {
+        if CommandLine.arguments.contains("--migrate-keys") {
+            let sem = DispatchSemaphore(value: 0)
+            var exitCode: Int32 = 0
+            Task.detached {
+                let settings = MonitorDatabase.shared.loadSettings()
+                let servers = MonitorDatabase.shared.loadServers()
+                let report = await SSHKeyMigrator.bootstrapAndMigrateFromUserSSHConfig(existingServers: servers)
+                do {
+                    try MonitorDatabase.shared.saveSettingsAndServers(settings: settings, servers: report.servers)
+                    try MonitorDatabase.shared.markInitialSSHConfigBootstrapCompleted()
+                    print("MIGRATED_KEYS=\(report.newlyImportedKeys) LINKED_SERVERS=\(report.linkedServers) SKIPPED=\(report.skippedReasons.count)")
+                    for s in report.skippedReasons {
+                        fputs("SKIPPED: \(s)\n", stderr)
+                    }
+                } catch {
+                    fputs("MIGRATION_SAVE_ERROR: \(error.localizedDescription)\n", stderr)
+                    exitCode = 1
+                }
+                sem.signal()
+            }
+            sem.wait()
+            exit(exitCode)
+        }
+
+        let app = NSApplication.shared
+        let delegate = GlassMonitorController()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
+    }
+}
