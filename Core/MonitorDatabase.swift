@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -1371,17 +1372,41 @@ public final class MonitorDatabase: @unchecked Sendable {
 // MARK: - ~/.ssh/config Importer & Demo Snapshot
 
 public enum SSHConfigImporter {
+    private static let maxIncludeDepth = 8
+    private static let maxIncludedFiles = 64
+    private static let maxConfigFileBytes: Int64 = 512 * 1024
+
     public static func parseDefaultSSHConfig() -> [ServerConfig] {
-        let sshConfigURL = FileManager.default.homeDirectoryForCurrentUser
+        let sshDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".ssh", isDirectory: true)
-            .appendingPathComponent("config")
-        guard let content = try? String(contentsOf: sshConfigURL, encoding: .utf8) else { return [] }
-        return parse(content: content)
+        let sshConfigURL = sshDir.appendingPathComponent("config")
+        return parse(fileURL: sshConfigURL, baseDirectory: sshDir)
     }
 
-    public static func parse(content: String) -> [ServerConfig] {
+    public static func parse(fileURL: URL, baseDirectory: URL? = nil) -> [ServerConfig] {
+        let sshBase = baseDirectory ?? fileURL.deletingLastPathComponent()
+        var state = ParserState(baseDirectory: sshBase)
+        state.parseFile(at: fileURL, depth: 0)
+        state.flushCurrent()
+        return state.results
+    }
+
+    public static func parse(content: String, baseDirectory: URL? = nil) -> [ServerConfig] {
+        let sshBase = baseDirectory ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".ssh", isDirectory: true)
+        var state = ParserState(baseDirectory: sshBase)
+        _ = state.parseContent(content, depth: 0)
+        state.flushCurrent()
+        return state.results
+    }
+
+    private struct ParserState {
+        let baseDirectory: URL
         var results: [ServerConfig] = []
         var seenAliases: Set<String> = []
+        var activeStack: Set<String> = []
+        var includedFileCount: Int = 0
+
         var currentAliases: [String] = []
         var currentHostName: String?
         var currentHostKeyAlias: String?
@@ -1389,7 +1414,7 @@ public enum SSHConfigImporter {
         var currentUser: String?
         var currentIdentity: String?
 
-        func flushCurrent() {
+        mutating func flushCurrent() {
             for alias in currentAliases {
                 guard SSHInputValidator.isSafeHostOrAlias(alias) else { continue }
                 let key = alias.lowercased()
@@ -1419,36 +1444,186 @@ public enum SSHConfigImporter {
             currentIdentity = nil
         }
 
-        for rawLine in content.components(separatedBy: .newlines) {
-            let noComment = rawLine.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
-            let line = noComment.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty { continue }
-            let parts = line.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" || $0 == "=" })
-            guard parts.count == 2 else { continue }
-            let key = parts[0].lowercased()
-            let val = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
-            switch key {
-            case "host":
+        mutating func parseFile(at url: URL, depth: Int) {
+            guard depth <= SSHConfigImporter.maxIncludeDepth else { return }
+            guard includedFileCount < SSHConfigImporter.maxIncludedFiles else { return }
+
+            let canonical = url.resolvingSymlinksInPath().standardizedFileURL.path
+            guard !activeStack.contains(canonical) else { return }
+
+            var st = stat()
+            guard stat(canonical, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_size >= 0,
+                  Int64(st.st_size) <= SSHConfigImporter.maxConfigFileBytes else {
+                return
+            }
+
+            guard let content = try? String(contentsOfFile: canonical, encoding: .utf8) else { return }
+            includedFileCount += 1
+            activeStack.insert(canonical)
+            defer { activeStack.remove(canonical) }
+
+            let definedSection = parseContent(content, depth: depth)
+            if definedSection {
                 flushCurrent()
-                currentAliases = val.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-            case "hostname":
-                if SSHInputValidator.isSafeHostOrAlias(val) { currentHostName = val }
-            case "hostkeyalias":
-                if SSHInputValidator.isSafeHostOrAlias(val) { currentHostKeyAlias = val }
-            case "port":
-                if let p = Int(val), (1...65535).contains(p) { currentPort = p }
-            case "user":
-                if SSHInputValidator.isSafeUsername(val) { currentUser = val }
-            case "identityfile":
-                if currentIdentity == nil {
-                    currentIdentity = val.replacingOccurrences(of: "\"", with: "")
-                }
-            default:
-                break
             }
         }
-        flushCurrent()
-        return results
+
+        @discardableResult
+        mutating func parseContent(_ content: String, depth: Int) -> Bool {
+            var definedSection = false
+            for rawLine in content.components(separatedBy: .newlines) {
+                let line = stripComment(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+                if line.isEmpty { continue }
+                let parts = line.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" || $0 == "=" })
+                guard parts.count == 2 else { continue }
+                let key = parts[0].lowercased()
+                var val = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if val.hasPrefix("=") {
+                    val = String(val.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if val.isEmpty { continue }
+
+                switch key {
+                case "include":
+                    guard depth < SSHConfigImporter.maxIncludeDepth else { continue }
+                    let patterns = splitShellTokens(val)
+                    for pattern in patterns {
+                        guard includedFileCount < SSHConfigImporter.maxIncludedFiles else { break }
+                        for matchedURL in resolveIncludePattern(pattern) {
+                            guard includedFileCount < SSHConfigImporter.maxIncludedFiles else { break }
+                            parseFile(at: matchedURL, depth: depth + 1)
+                        }
+                    }
+                case "host":
+                    flushCurrent()
+                    definedSection = true
+                    currentAliases = splitShellTokens(val)
+                case "match":
+                    flushCurrent()
+                    definedSection = true
+                case "hostname":
+                    guard !currentAliases.isEmpty else { continue }
+                    let unquoted = unquote(val)
+                    if currentHostName == nil, SSHInputValidator.isSafeHostOrAlias(unquoted) {
+                        currentHostName = unquoted
+                    }
+                case "hostkeyalias":
+                    guard !currentAliases.isEmpty else { continue }
+                    let unquoted = unquote(val)
+                    if currentHostKeyAlias == nil, SSHInputValidator.isSafeHostOrAlias(unquoted) {
+                        currentHostKeyAlias = unquoted
+                    }
+                case "port":
+                    guard !currentAliases.isEmpty else { continue }
+                    if currentPort == nil, let p = Int(unquote(val)), (1...65535).contains(p) {
+                        currentPort = p
+                    }
+                case "user":
+                    guard !currentAliases.isEmpty else { continue }
+                    let unquoted = unquote(val)
+                    if currentUser == nil, SSHInputValidator.isSafeUsername(unquoted) {
+                        currentUser = unquoted
+                    }
+                case "identityfile":
+                    guard !currentAliases.isEmpty else { continue }
+                    if currentIdentity == nil {
+                        currentIdentity = unquote(val)
+                    }
+                default:
+                    break
+                }
+            }
+            return definedSection
+        }
+
+        private func resolveIncludePattern(_ rawPattern: String) -> [URL] {
+            let trimmed = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return [] }
+
+            let expandedPattern: String
+            if trimmed == "~" {
+                expandedPattern = FileManager.default.homeDirectoryForCurrentUser.path
+            } else if trimmed.hasPrefix("~/") {
+                expandedPattern = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent(String(trimmed.dropFirst(2))).path
+            } else if trimmed.hasPrefix("/") {
+                expandedPattern = trimmed
+            } else {
+                expandedPattern = baseDirectory.appendingPathComponent(trimmed).path
+            }
+
+            var gt = glob_t()
+            let rc = expandedPattern.withCString { cpat in
+                glob(cpat, 0, nil, &gt)
+            }
+            defer { globfree(&gt) }
+            guard rc == 0, let pathv = gt.gl_pathv else { return [] }
+
+            var urls: [URL] = []
+            let count = Int(gt.gl_matchc)
+            urls.reserveCapacity(count)
+            for i in 0..<count {
+                if let cstr = pathv[i] {
+                    urls.append(URL(fileURLWithPath: String(cString: cstr)))
+                }
+            }
+            return urls
+        }
+
+        private func stripComment(_ line: String) -> String {
+            var inDouble = false
+            var inSingle = false
+            var out = ""
+            out.reserveCapacity(line.count)
+            for ch in line {
+                if ch == "\"" && !inSingle {
+                    inDouble.toggle()
+                } else if ch == "'" && !inDouble {
+                    inSingle.toggle()
+                } else if ch == "#" && !inDouble && !inSingle {
+                    break
+                }
+                out.append(ch)
+            }
+            return out
+        }
+
+        private func splitShellTokens(_ value: String) -> [String] {
+            var tokens: [String] = []
+            var current = ""
+            var inDouble = false
+            var inSingle = false
+
+            for ch in value {
+                if ch == "\"" && !inSingle {
+                    inDouble.toggle()
+                } else if ch == "'" && !inDouble {
+                    inSingle.toggle()
+                } else if (ch == " " || ch == "\t") && !inDouble && !inSingle {
+                    if !current.isEmpty {
+                        tokens.append(current)
+                        current = ""
+                    }
+                } else {
+                    current.append(ch)
+                }
+            }
+            if !current.isEmpty {
+                tokens.append(current)
+            }
+            return tokens
+        }
+
+        private func unquote(_ value: String) -> String {
+            if value.count >= 2,
+               (value.hasPrefix("\"") && value.hasSuffix("\"")) ||
+               (value.hasPrefix("'") && value.hasSuffix("'")) {
+                return String(value.dropFirst().dropLast())
+            }
+            return value
+        }
     }
 }
 
