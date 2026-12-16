@@ -584,6 +584,7 @@ public final class SSHTelemetryClient: @unchecked Sendable {
             args.append(contentsOf: [
                 "-o", "IdentityAgent=none",
                 "-o", "IdentitiesOnly=yes",
+                "-o", "UseKeychain=yes",
                 "-i", expanded,
             ])
         } else {

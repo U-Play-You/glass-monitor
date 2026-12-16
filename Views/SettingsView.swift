@@ -349,21 +349,26 @@ public final class SettingsEditorViewModel: ObservableObject {
                 guard size >= 64 && size <= 65_536 else {
                     throw PrivateSSHAgentError.keyImportFailed("私钥文件大小超出允许范围（64 B – 64 KiB）")
                 }
-                var data = try Data(contentsOf: url)
-                let saved = try await Task.detached(priority: .userInitiated) {
-                    defer { VaultCrypto.zeroMemory(&data) }
-                    let inspected = try PrivateSSHAgent.shared.validateAndInspectPEM(&data)
-                    return try MonitorDatabase.shared.storeEncryptedKey(
+                let (saved, isAppleKC): (ManagedSSHKey, Bool) = try await Task.detached(priority: .userInitiated) {
+                    let inspected = try PrivateSSHAgent.shared.inspectKeyFile(at: url)
+                    var payload = inspected.storagePayload
+                    defer { VaultCrypto.zeroMemory(&payload) }
+                    let stored = try MonitorDatabase.shared.storeEncryptedKey(
                         name: finalName,
                         keyType: inspected.keyType,
                         publicKey: inspected.publicKey,
                         fingerprintSHA256: inspected.fingerprintSHA256,
-                        pemData: data
+                        pemData: payload
                     )
+                    return (stored, inspected.isAppleKeychainBacked)
                 }.value
                 self.managedKeys = MonitorDatabase.shared.listManagedKeys()
                 self.keyImportName = ""
-                self.statusMessage = "私钥「\(saved.name)」已使用 \(VaultCrypto.shared.currentBackendMode.rawValue) + AES-256-GCM 加密入库（\(saved.fingerprintSHA256)）"
+                if isAppleKC {
+                    self.statusMessage = "加密私钥「\(saved.name)」已关联 macOS Data Protection Keychain 托管入库（\(saved.fingerprintSHA256)）"
+                } else {
+                    self.statusMessage = "私钥「\(saved.name)」已使用 \(VaultCrypto.shared.currentBackendMode.rawValue) + AES-256-GCM 加密入库（\(saved.fingerprintSHA256)）"
+                }
             } catch {
                 self.statusMessage = error.localizedDescription
             }
@@ -371,11 +376,27 @@ public final class SettingsEditorViewModel: ObservableObject {
         }
     }
 
+    public func importKeyFromClipboard() {
+        guard let raw = NSPasteboard.general.string(forType: .string) else {
+            statusMessage = "剪贴板中没有文本内容"
+            return
+        }
+        importRawPEMText(raw, clearClipboardOnSuccess: true)
+    }
+
     public func importKeyFromPastedPEM() {
-        let trimmed = keyImportPEM.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = keyImportPEM
         keyImportPEM = "" // Clear UI text immediately regardless of outcome (L-02)
-        guard !trimmed.isEmpty, var data = trimmed.data(using: .utf8) else {
-            statusMessage = "请先粘贴 PEM 私钥内容"
+        importRawPEMText(raw, clearClipboardOnSuccess: false)
+    }
+
+    private func importRawPEMText(_ raw: String, clearClipboardOnSuccess: Bool) {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty, var data = (normalized + "\n").data(using: .utf8) else {
+            statusMessage = "请先粘贴或复制完整的 PEM 私钥内容"
             return
         }
         let customName = keyImportName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -397,9 +418,13 @@ public final class SettingsEditorViewModel: ObservableObject {
                         pemData: data
                     )
                 }.value
+                if clearClipboardOnSuccess {
+                    NSPasteboard.general.clearContents()
+                }
                 self.managedKeys = MonitorDatabase.shared.listManagedKeys()
                 self.keyImportName = ""
-                self.statusMessage = "私钥「\(saved.name)」已加密入库（\(saved.fingerprintSHA256)）"
+                let clipNote = clearClipboardOnSuccess ? "，并已清空剪贴板" : ""
+                self.statusMessage = "私钥「\(saved.name)」已加密入库（\(saved.fingerprintSHA256)）\(clipNote)"
             } catch {
                 self.statusMessage = error.localizedDescription
             }
@@ -463,7 +488,17 @@ public final class SettingsEditorViewModel: ObservableObject {
                     return
                 }
                 var pem = try MonitorDatabase.shared.loadDecryptedKeyPEM(id: key.id)
-                let text = String(data: pem, encoding: .utf8) ?? ""
+                let text: String
+                if let kcPath = PrivateSSHAgent.parseAppleKeychainReference(from: pem) {
+                    text = """
+                    [macOS Data Protection Keychain 硬件保护模式]
+                    加密私钥文件：\(kcPath)
+                    公钥指纹：\(key.fingerprintSHA256)
+                    说明：此私钥以随机口令加密保存于磁盘，口令仅存于 Apple 系统数据保护钥匙串（Secure Enclave），应用数据库内不保存明文私钥。
+                    """
+                } else {
+                    text = String(data: pem, encoding: .utf8) ?? ""
+                }
                 VaultCrypto.zeroMemory(&pem)
 
                 self.revealedKeyName = key.name
@@ -1096,16 +1131,37 @@ public struct SettingsRootView: View {
                         .background(RoundedRectangle(cornerRadius: 8).stroke(Color.orange.opacity(0.6)))
                     }
 
-                    HStack(spacing: 8) {
-                        TextField("私钥别名（可选）", text: $editor.keyImportName)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 150)
-                        SecureField("或粘贴 PEM 私钥全文（提交后自动清零输入框）", text: $editor.keyImportPEM)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11, design: .monospaced))
-                        Button("加密入库") { editor.importKeyFromPastedPEM() }
-                            .disabled(editor.isBusy)
-                            .controlSize(.small)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            TextField("私钥别名（可选，例如 prod-ed25519）", text: $editor.keyImportName)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 230)
+                            Button("从剪贴板直接加密入库") { editor.importKeyFromClipboard() }
+                                .disabled(editor.isBusy)
+                                .controlSize(.small)
+                            Spacer()
+                            Button("将下方文本加密入库") { editor.importKeyFromPastedPEM() }
+                                .disabled(editor.isBusy || editor.keyImportPEM.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .controlSize(.small)
+                        }
+
+                        ZStack(alignment: .topLeading) {
+                            TextEditor(text: $editor.keyImportPEM)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .scrollContentBackground(.hidden)
+                                .padding(4)
+                                .frame(height: 68)
+                            if editor.keyImportPEM.isEmpty {
+                                Text("或按 ⌘V 粘贴多行 PEM 私钥全文（入库、切页或失焦后自动清空）")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.secondary.opacity(0.7))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 6)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.14), lineWidth: 0.7))
                     }
                 }
 

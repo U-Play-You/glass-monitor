@@ -246,12 +246,29 @@ public enum BoundedProcessRunner {
     }
 }
 
+public struct InspectedSSHKey: Sendable {
+    public let keyType: String
+    public let publicKey: String
+    public let fingerprintSHA256: String
+    public let storagePayload: Data
+    public let isAppleKeychainBacked: Bool
+}
+
 /// Serialized, isolated app-private `/usr/bin/ssh-agent` manager:
 /// - Refuses key decryption/loading when `VaultCrypto.shared.isVaultLocked == true` (R-03)
 /// - Explicitly distinguishes "agent has no identities" from actual `ssh-add` errors (R-06)
 /// - Rolls back (terminates agent) on any partial sync failure and verifies post-load fingerprints on single-key load
 public final class PrivateSSHAgent: @unchecked Sendable {
     public static let shared = PrivateSSHAgent()
+    public static let appleKeychainMarker = "GM-APPLE-KEYCHAIN-PATH-V1:\n"
+
+    public static func parseAppleKeychainReference(from data: Data) -> String? {
+        guard let text = String(data: data, encoding: .utf8),
+              text.hasPrefix(appleKeychainMarker) else { return nil }
+        let path = text.dropFirst(appleKeychainMarker.count)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return path.isEmpty ? nil : path
+    }
 
     private let queue = DispatchQueue(label: "com.uplayyou.glassmonitor.private-agent")
     private var agentProcess: Process?
@@ -309,20 +326,7 @@ public final class PrivateSSHAgent: @unchecked Sendable {
                     }
                     var pem = try MonitorDatabase.shared.loadDecryptedKeyPEM(id: key.id)
                     defer { VaultCrypto.zeroMemory(&pem) }
-                    if pem.last != 0x0A { pem.append(0x0A) }
-
-                    let addRes = BoundedProcessRunner.runSync(
-                        executable: "/usr/bin/ssh-add",
-                        arguments: ["-t", "\(keyLifetimeSeconds)", "-"],
-                        env: agentEnv(sock: activeSock),
-                        stdinData: pem,
-                        timeoutSeconds: 4.0
-                    )
-                    guard addRes.exitCode == 0 else {
-                        throw PrivateSSHAgentError.agentSyncFailed(
-                            addRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                        )
-                    }
+                    try addDecryptedPayloadLocked(&pem, toSock: activeSock)
                     let pubURL = try writePublicKeySelectorFileLocked(for: key)
                     selectorURLsByKeyId[key.id] = pubURL
                     expectedFPs.insert(key.fingerprintSHA256)
@@ -353,17 +357,7 @@ public final class PrivateSSHAgent: @unchecked Sendable {
             if !loaded.contains(key.fingerprintSHA256) {
                 var pem = try MonitorDatabase.shared.loadDecryptedKeyPEM(id: key.id)
                 defer { VaultCrypto.zeroMemory(&pem) }
-                if pem.last != 0x0A { pem.append(0x0A) }
-                let addRes = BoundedProcessRunner.runSync(
-                    executable: "/usr/bin/ssh-add",
-                    arguments: ["-t", "\(keyLifetimeSeconds)", "-"],
-                    env: agentEnv(sock: sock),
-                    stdinData: pem,
-                    timeoutSeconds: 4.0
-                )
-                guard addRes.exitCode == 0 else {
-                    throw PrivateSSHAgentError.agentSyncFailed(addRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
-                }
+                try addDecryptedPayloadLocked(&pem, toSock: sock)
                 // Post-load verification (R-06)
                 let postLoaded = try queryLoadedFingerprintsLocked(sock: sock)
                 guard postLoaded.contains(key.fingerprintSHA256) else {
@@ -389,6 +383,154 @@ public final class PrivateSSHAgent: @unchecked Sendable {
                 try? FileManager.default.removeItem(at: url)
             }
             selectorURLsByKeyId.removeAll()
+        }
+    }
+
+    /// Inspect a key file on disk:
+    /// 1) If unencrypted, validates PEM in a disposable ssh-agent and returns the PEM bytes for AES-256-GCM vault storage.
+    /// 2) If encrypted with a passphrase stored in macOS Data Protection Keychain (e.g. `ssh-add --apple-use-keychain`),
+    ///    unlocks via Apple's `/usr/bin/ssh-add --apple-use-keychain` in a disposable agent and returns an encrypted Keychain-path reference
+    ///    so the private key remains encrypted on disk and protected by Apple's Secure Enclave.
+    public func inspectKeyFile(at url: URL) throws -> InspectedSSHKey {
+        let canonical = url.standardizedFileURL.path
+        var st = stat()
+        guard lstat(canonical, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == getuid(),
+              st.st_size >= 64,
+              st.st_size <= 65_536 else {
+            throw PrivateSSHAgentError.keyImportFailed("私钥文件无效、为符号链接或大小超出范围")
+        }
+
+        var data = try Data(contentsOf: URL(fileURLWithPath: canonical))
+        do {
+            let inspected = try validateAndInspectPEM(&data)
+            return InspectedSSHKey(
+                keyType: inspected.keyType,
+                publicKey: inspected.publicKey,
+                fingerprintSHA256: inspected.fingerprintSHA256,
+                storagePayload: data,
+                isAppleKeychainBacked: false
+            )
+        } catch let pemErr {
+            VaultCrypto.zeroMemory(&data)
+            guard (st.st_mode & 0o077) == 0 else {
+                throw pemErr
+            }
+            if let kc = try? validateAppleKeychainKeyFile(canonicalPath: canonical) {
+                let refPayload = Data("\(Self.appleKeychainMarker)\(canonical)\n".utf8)
+                return InspectedSSHKey(
+                    keyType: kc.keyType,
+                    publicKey: kc.publicKey,
+                    fingerprintSHA256: kc.fingerprintSHA256,
+                    storagePayload: refPayload,
+                    isAppleKeychainBacked: true
+                )
+            }
+            throw PrivateSSHAgentError.keyImportFailed(
+                "私钥受口令保护且未在 macOS 钥匙串中找到对应密码（可先执行 /usr/bin/ssh-add --apple-use-keychain 写入钥匙串，或导入无口令私钥）"
+            )
+        }
+    }
+
+    private func validateAppleKeychainKeyFile(canonicalPath: String) throws -> (keyType: String, publicKey: String, fingerprintSHA256: String) {
+        try SecureFS.ensurePrivateDirectory(SecureFS.agentRuntimeDirectory, excludeFromBackup: true)
+        let probeSock = SecureFS.agentRuntimeDirectory.appendingPathComponent("k-\(VaultCrypto.shortHexHash(UUID().uuidString, bytes: 4)).sock")
+        try SecureFS.validateSocketPathLength(probeSock.path)
+
+        let agent = Process()
+        agent.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-agent")
+        agent.arguments = ["-D", "-a", probeSock.path]
+        agent.standardInput = FileHandle.nullDevice
+        agent.standardOutput = FileHandle.nullDevice
+        agent.standardError = FileHandle.nullDevice
+        try agent.run()
+        defer {
+            if agent.isRunning {
+                agent.terminate()
+                let deadline = Date().addingTimeInterval(0.5)
+                while agent.isRunning && Date() < deadline { usleep(20_000) }
+                if agent.isRunning { _ = Darwin.kill(agent.processIdentifier, SIGKILL) }
+                agent.waitUntilExit()
+            }
+            try? FileManager.default.removeItem(at: probeSock)
+        }
+
+        let deadline = Date().addingTimeInterval(1.2)
+        while !SecureFS.verifyPrivateSocket(probeSock.path) && Date() < deadline {
+            usleep(20_000)
+        }
+        guard agent.isRunning && SecureFS.verifyPrivateSocket(probeSock.path) else {
+            throw PrivateSSHAgentError.keyImportFailed("临时验证 agent 未能建立安全 socket")
+        }
+
+        let env = appleKeychainAgentEnv(sock: probeSock.path)
+        let addRes = BoundedProcessRunner.runSync(
+            executable: "/usr/bin/ssh-add",
+            arguments: ["-t", "30", "--apple-use-keychain", canonicalPath],
+            env: env,
+            timeoutSeconds: 5.0
+        )
+        guard addRes.exitCode == 0 else {
+            throw PrivateSSHAgentError.keyImportFailed("无法从 macOS 钥匙串自动解锁该加密私钥")
+        }
+
+        let listRes = BoundedProcessRunner.runSync(executable: "/usr/bin/ssh-add", arguments: ["-L"], env: env, timeoutSeconds: 3.0)
+        let lines = listRes.stdout
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard listRes.exitCode == 0, lines.count == 1, let firstLine = lines.first else {
+            throw PrivateSSHAgentError.keyImportFailed("私钥文件必须仅包含单个有效 SSH 私钥")
+        }
+        let parts = firstLine.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        guard parts.count >= 2 else {
+            throw PrivateSSHAgentError.keyImportFailed("公钥格式异常")
+        }
+        let keyType = String(parts[0])
+        let pubB64 = String(parts[1])
+        guard SSHInputValidator.isSafeKeyType(keyType),
+              SSHInputValidator.isSafePublicKeyBase64(pubB64),
+              let fp = VaultCrypto.sshFingerprintSHA256(publicKeyLine: "\(keyType) \(pubB64)") else {
+            throw PrivateSSHAgentError.keyImportFailed("无法计算有效 SHA256 指纹")
+        }
+        return (keyType, pubB64, fp)
+    }
+
+    private func addDecryptedPayloadLocked(_ payload: inout Data, toSock sock: String) throws {
+        if let refPath = Self.parseAppleKeychainReference(from: payload) {
+            var st = stat()
+            guard lstat(refPath, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_uid == getuid(),
+                  (st.st_mode & 0o077) == 0 else {
+                throw PrivateSSHAgentError.agentSyncFailed("加密私钥文件缺失或权限不安全：\(refPath)")
+            }
+            let addRes = BoundedProcessRunner.runSync(
+                executable: "/usr/bin/ssh-add",
+                arguments: ["-t", "\(keyLifetimeSeconds)", "--apple-use-keychain", refPath],
+                env: appleKeychainAgentEnv(sock: sock),
+                timeoutSeconds: 5.0
+            )
+            guard addRes.exitCode == 0 else {
+                let err = addRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                throw PrivateSSHAgentError.agentSyncFailed(err.isEmpty ? "macOS 钥匙串解锁加密私钥失败：\(refPath)" : err)
+            }
+            return
+        }
+
+        if payload.last != 0x0A { payload.append(0x0A) }
+        let addRes = BoundedProcessRunner.runSync(
+            executable: "/usr/bin/ssh-add",
+            arguments: ["-t", "\(keyLifetimeSeconds)", "-"],
+            env: agentEnv(sock: sock),
+            stdinData: payload,
+            timeoutSeconds: 4.0
+        )
+        guard addRes.exitCode == 0 else {
+            throw PrivateSSHAgentError.agentSyncFailed(
+                addRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
         }
     }
 
@@ -770,6 +912,16 @@ public final class PrivateSSHAgent: @unchecked Sendable {
             "PATH": "/usr/bin:/bin",
         ]
     }
+
+    private func appleKeychainAgentEnv(sock: String) -> [String: String] {
+        [
+            "SSH_AUTH_SOCK": sock,
+            "SSH_ASKPASS": "/usr/bin/false",
+            "SSH_ASKPASS_REQUIRE": "force",
+            "DISPLAY": ":0",
+            "PATH": "/usr/bin:/bin",
+        ]
+    }
 }
 
 // MARK: - Default SSH Private Key Vault Migrator
@@ -983,10 +1135,9 @@ public enum SSHKeyMigrator {
                 }
 
                 do {
-                    var data = try Data(contentsOf: url)
-                    defer { VaultCrypto.zeroMemory(&data) }
-
-                    let inspected = try PrivateSSHAgent.shared.validateAndInspectPEM(&data)
+                    let inspected = try PrivateSSHAgent.shared.inspectKeyFile(at: url)
+                    var payload = inspected.storagePayload
+                    defer { VaultCrypto.zeroMemory(&payload) }
                     let keyRecord: ManagedSSHKey
                     if let existing = existingByFP[inspected.fingerprintSHA256] {
                         keyRecord = existing
@@ -1003,7 +1154,7 @@ public enum SSHKeyMigrator {
                             keyType: inspected.keyType,
                             publicKey: inspected.publicKey,
                             fingerprintSHA256: inspected.fingerprintSHA256,
-                            pemData: data
+                            pemData: payload
                         )
                         existingByFP[saved.fingerprintSHA256] = saved
                         usedNames.insert(saved.name)
