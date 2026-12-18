@@ -374,14 +374,14 @@ public enum SecureFS {
         }
     }
 
-    /// Atomically write data to a file with `0600` permissions via `O_NOFOLLOW` + `fchmod`, excluding from backup.
-    public static func writePrivateFile(_ data: Data, to url: URL, excludeFromBackup: Bool = true) throws {
+    /// Atomically write data to a file with `0600` (or custom) permissions via `O_NOFOLLOW` + `fchmod`, excluding from backup.
+    public static func writePrivateFile(_ data: Data, to url: URL, mode: mode_t = 0o600, excludeFromBackup: Bool = true) throws {
         let parent = url.deletingLastPathComponent()
         try ensurePrivateDirectory(parent, excludeFromBackup: excludeFromBackup)
         let tmpName = ".tmp-\(UUID().uuidString.prefix(8))"
         let tmpURL = parent.appendingPathComponent(tmpName)
 
-        let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
         guard fd >= 0 else {
             throw VaultSecurityError.insecurePath(tmpURL.path)
         }
@@ -390,7 +390,7 @@ public enum SecureFS {
             close(fd)
             if !writeOK { unlink(tmpURL.path) }
         }
-        guard fchmod(fd, 0o600) == 0 else {
+        guard fchmod(fd, mode) == 0 else {
             throw VaultSecurityError.insecurePath(tmpURL.path)
         }
         try data.withUnsafeBytes { rawBuf in
@@ -411,11 +411,40 @@ public enum SecureFS {
             throw VaultSecurityError.insecurePath(url.path)
         }
         writeOK = true
-        try protectExistingRegularFile(url, excludeFromBackup: excludeFromBackup)
+        try protectExistingRegularFile(url, mode: mode, excludeFromBackup: excludeFromBackup)
     }
 
-    /// Verify existing regular file (non-symlink, owned by current UID) and enforce `0600` via `fchmod`.
-    public static func protectExistingRegularFile(_ url: URL, excludeFromBackup: Bool = true) throws {
+    /// Best-effort zero-overwrite (`O_NOFOLLOW` + `fsync`) and unlink for ephemeral key/passphrase files.
+    public static func secureDeleteFile(_ url: URL) {
+        let path = url.path
+        let fd = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd >= 0 {
+            var st = stat()
+            if fstat(fd, &st) == 0,
+               (st.st_mode & S_IFMT) == S_IFREG,
+               st.st_uid == getuid(),
+               st.st_size > 0,
+               st.st_size <= 1_048_576 {
+                let zeros = [UInt8](repeating: 0, count: min(Int(st.st_size), 4096))
+                var remaining = Int(st.st_size)
+                _ = lseek(fd, 0, SEEK_SET)
+                while remaining > 0 {
+                    let chunk = min(remaining, zeros.count)
+                    let written = zeros.withUnsafeBytes { raw in
+                        Darwin.write(fd, raw.baseAddress, chunk)
+                    }
+                    if written <= 0 { break }
+                    remaining -= written
+                }
+                _ = fsync(fd)
+            }
+            close(fd)
+        }
+        unlink(path)
+    }
+
+    /// Verify existing regular file (non-symlink, owned by current UID) and enforce `0600` (or custom) via `fchmod`.
+    public static func protectExistingRegularFile(_ url: URL, mode: mode_t = 0o600, excludeFromBackup: Bool = true) throws {
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else {
             throw VaultSecurityError.insecurePath(url.path)
@@ -426,7 +455,7 @@ public enum SecureFS {
         guard fstat(fd, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFREG,
               st.st_uid == getuid(),
-              fchmod(fd, 0o600) == 0 else {
+              fchmod(fd, mode) == 0 else {
             throw VaultSecurityError.insecurePath(url.path)
         }
         if excludeFromBackup {

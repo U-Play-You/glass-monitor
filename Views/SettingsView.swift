@@ -39,6 +39,7 @@ public final class SettingsEditorViewModel: ObservableObject {
     @Published public var statusMessage: String?
     @Published public var isBusy: Bool = false
     @Published public var importSheetVM: OnboardingImportViewModel? = nil
+    @Published public var passphraseSheetVM: PassphraseImportSheetViewModel? = nil
 
     public var isWindowVisible: Bool = false
     public var isAuthenticatingBiometrics: Bool { activeAuthContext != nil }
@@ -87,13 +88,13 @@ public final class SettingsEditorViewModel: ObservableObject {
     }
 
     /// Called on window focus loss (`windowDidResignKey`): hides any revealed key preview,
-    /// but does NOT invalidate an active Touch ID system prompt (which itself takes key focus).
+    /// but does NOT invalidate an active Touch ID system prompt or passphrase sheet (which take key focus).
     public func handleWindowResignKey() {
-        guard !isAuthenticatingBiometrics else { return }
+        guard !isAuthenticatingBiometrics && passphraseSheetVM == nil else { return }
         clearSensitiveState()
     }
 
-    /// Immediately purge decrypted private key preview, pasted PEM buffer, and cancel any pending Touch ID request.
+    /// Immediately purge decrypted private key preview, pasted PEM buffer, pending passphrase import, and cancel any pending Touch ID request.
     public func clearSensitiveState() {
         previewAutoHideWork?.cancel()
         previewAutoHideWork = nil
@@ -103,6 +104,8 @@ public final class SettingsEditorViewModel: ObservableObject {
         revealedPEMPreview = nil
         revealedKeyName = nil
         keyImportPEM = ""
+        passphraseSheetVM?.zeroAndClear()
+        passphraseSheetVM = nil
         scannedDiffs = []
         scannedTrustRevision = nil
         expectedFingerprintInput = ""
@@ -343,37 +346,139 @@ public final class SettingsEditorViewModel: ObservableObject {
 
         Task { [weak self] in
             guard let self else { return }
+            enum FileImportOutcome {
+                case saved(ManagedSSHKey)
+                case needsPassphrase(Data)
+            }
             do {
-                let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
-                let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
-                guard size >= 64 && size <= 65_536 else {
-                    throw PrivateSSHAgentError.keyImportFailed("私钥文件大小超出允许范围（64 B – 64 KiB）")
-                }
-                let (saved, isAppleKC): (ManagedSSHKey, Bool) = try await Task.detached(priority: .userInitiated) {
-                    let inspected = try PrivateSSHAgent.shared.inspectKeyFile(at: url)
-                    var payload = inspected.storagePayload
-                    defer { VaultCrypto.zeroMemory(&payload) }
-                    let stored = try MonitorDatabase.shared.storeEncryptedKey(
-                        name: finalName,
-                        keyType: inspected.keyType,
-                        publicKey: inspected.publicKey,
-                        fingerprintSHA256: inspected.fingerprintSHA256,
-                        pemData: payload
-                    )
-                    return (stored, inspected.isAppleKeychainBacked)
+                let outcome: FileImportOutcome = try await Task.detached(priority: .userInitiated) {
+                    let canonical = url.standardizedFileURL.path
+                    var st = stat()
+                    guard lstat(canonical, &st) == 0,
+                          (st.st_mode & S_IFMT) == S_IFREG,
+                          st.st_uid == getuid(),
+                          st.st_size >= 64,
+                          st.st_size <= 65_536 else {
+                        throw PrivateSSHAgentError.keyImportFailed("私钥文件无效、为符号链接或大小超出范围（64 B – 64 KiB）")
+                    }
+                    var rawBytes = try Data(contentsOf: URL(fileURLWithPath: canonical))
+                    do {
+                        let inspected = try PrivateSSHAgent.shared.inspectPEMData(rawBytes)
+                        VaultCrypto.zeroMemory(&rawBytes)
+                        var payload = inspected.storagePayload
+                        defer { VaultCrypto.zeroMemory(&payload) }
+                        let stored = try MonitorDatabase.shared.storeEncryptedKey(
+                            name: finalName,
+                            keyType: inspected.keyType,
+                            publicKey: inspected.publicKey,
+                            fingerprintSHA256: inspected.fingerprintSHA256,
+                            pemData: payload
+                        )
+                        return .saved(stored)
+                    } catch PrivateSSHAgentError.passphraseRequired {
+                        return .needsPassphrase(rawBytes)
+                    } catch {
+                        VaultCrypto.zeroMemory(&rawBytes)
+                        throw error
+                    }
                 }.value
-                self.managedKeys = MonitorDatabase.shared.listManagedKeys()
-                self.keyImportName = ""
-                if isAppleKC {
-                    self.statusMessage = "加密私钥「\(saved.name)」已关联 macOS Data Protection Keychain 托管入库（\(saved.fingerprintSHA256)）"
-                } else {
+
+                switch outcome {
+                case .saved(let saved):
+                    self.managedKeys = MonitorDatabase.shared.listManagedKeys()
+                    self.keyImportName = ""
                     self.statusMessage = "私钥「\(saved.name)」已使用 \(VaultCrypto.shared.currentBackendMode.rawValue) + AES-256-GCM 加密入库（\(saved.fingerprintSHA256)）"
+                case .needsPassphrase(let encryptedBytes):
+                    self.presentPassphraseImportSheet(
+                        keyName: finalName,
+                        sourceDescription: url.lastPathComponent,
+                        encryptedPEMData: encryptedBytes,
+                        clearClipboardOnSuccess: false
+                    )
                 }
             } catch {
                 self.statusMessage = error.localizedDescription
             }
             self.isBusy = false
         }
+    }
+
+    public func generateDedicatedEd25519Key() {
+        let customName = keyImportName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = customName.isEmpty ? "monitor-ed25519-\(managedKeys.count + 1)" : customName
+        isBusy = true
+        statusMessage = "正在内置加密库中生成专用 Ed25519 密钥「\(finalName)」..."
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let saved: ManagedSSHKey = try await Task.detached(priority: .userInitiated) {
+                    let generated = try PrivateSSHAgent.shared.generateDedicatedEd25519Key(comment: "glassmonitor-\(finalName)")
+                    var payload = generated.storagePayload
+                    defer { VaultCrypto.zeroMemory(&payload) }
+                    return try MonitorDatabase.shared.storeEncryptedKey(
+                        name: finalName,
+                        keyType: generated.keyType,
+                        publicKey: generated.publicKey,
+                        fingerprintSHA256: generated.fingerprintSHA256,
+                        pemData: payload
+                    )
+                }.value
+                self.managedKeys = MonitorDatabase.shared.listManagedKeys()
+                self.keyImportName = ""
+                let pubLine = Self.formattedPublicKeyLine(for: saved)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(pubLine, forType: .string)
+                self.statusMessage = "已生成专用私钥「\(saved.name)」并存入加密数据库（公钥已复制到剪贴板，\(saved.fingerprintSHA256)）"
+            } catch {
+                self.statusMessage = error.localizedDescription
+            }
+            self.isBusy = false
+        }
+    }
+
+    public func copyPublicKey(_ key: ManagedSSHKey) {
+        let pubLine = Self.formattedPublicKeyLine(for: key)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(pubLine, forType: .string)
+        statusMessage = "已复制「\(key.name)」的 OpenSSH 公钥到剪贴板（可追加至服务器 ~/.ssh/authorized_keys）"
+    }
+
+    private static func formattedPublicKeyLine(for key: ManagedSSHKey) -> String {
+        let cleanName = key.name.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == ".") }
+        let label = cleanName.isEmpty ? "glassmonitor" : "glassmonitor-\(cleanName)"
+        return "\(key.keyType) \(key.publicKey) \(label)"
+    }
+
+    private func presentPassphraseImportSheet(
+        keyName: String,
+        sourceDescription: String,
+        encryptedPEMData: Data,
+        clearClipboardOnSuccess: Bool
+    ) {
+        passphraseSheetVM?.zeroAndClear()
+        let vm = PassphraseImportSheetViewModel(
+            keyName: keyName,
+            sourceDescription: sourceDescription,
+            encryptedPEMData: encryptedPEMData,
+            clearClipboardOnSuccess: clearClipboardOnSuccess,
+            onImported: { [weak self] saved, didClearClipboard in
+                guard let self else { return }
+                self.passphraseSheetVM?.zeroAndClear()
+                self.passphraseSheetVM = nil
+                self.managedKeys = MonitorDatabase.shared.listManagedKeys()
+                self.keyImportName = ""
+                let clipNote = didClearClipboard ? "，并已清空剪贴板" : ""
+                self.statusMessage = "私钥「\(saved.name)」已解密并经 AES-256-GCM 存入内置数据库（\(saved.fingerprintSHA256)）\(clipNote)"
+            },
+            onCancel: { [weak self] in
+                self?.passphraseSheetVM?.zeroAndClear()
+                self?.passphraseSheetVM = nil
+                self?.statusMessage = "已取消带口令私钥导入"
+            }
+        )
+        self.passphraseSheetVM = vm
+        self.statusMessage = "私钥「\(keyName)」受口令保护，请在弹窗中输入口令以解密转存至内置加密数据库"
     }
 
     public func importKeyFromClipboard() {
@@ -406,26 +511,54 @@ public final class SettingsEditorViewModel: ObservableObject {
 
         Task { [weak self] in
             guard let self else { return }
+            enum TextImportOutcome {
+                case saved(ManagedSSHKey)
+                case needsPassphrase(Data)
+            }
             do {
-                let saved = try await Task.detached(priority: .userInitiated) {
-                    defer { VaultCrypto.zeroMemory(&data) }
-                    let inspected = try PrivateSSHAgent.shared.validateAndInspectPEM(&data)
-                    return try MonitorDatabase.shared.storeEncryptedKey(
-                        name: finalName,
-                        keyType: inspected.keyType,
-                        publicKey: inspected.publicKey,
-                        fingerprintSHA256: inspected.fingerprintSHA256,
-                        pemData: data
-                    )
+                let outcome: TextImportOutcome = try await Task.detached(priority: .userInitiated) {
+                    var rawBytes = data
+                    do {
+                        let inspected = try PrivateSSHAgent.shared.inspectPEMData(rawBytes)
+                        VaultCrypto.zeroMemory(&rawBytes)
+                        var payload = inspected.storagePayload
+                        defer { VaultCrypto.zeroMemory(&payload) }
+                        let stored = try MonitorDatabase.shared.storeEncryptedKey(
+                            name: finalName,
+                            keyType: inspected.keyType,
+                            publicKey: inspected.publicKey,
+                            fingerprintSHA256: inspected.fingerprintSHA256,
+                            pemData: payload
+                        )
+                        return .saved(stored)
+                    } catch PrivateSSHAgentError.passphraseRequired {
+                        return .needsPassphrase(rawBytes)
+                    } catch {
+                        VaultCrypto.zeroMemory(&rawBytes)
+                        throw error
+                    }
                 }.value
-                if clearClipboardOnSuccess {
-                    NSPasteboard.general.clearContents()
+                VaultCrypto.zeroMemory(&data)
+
+                switch outcome {
+                case .saved(let saved):
+                    if clearClipboardOnSuccess {
+                        NSPasteboard.general.clearContents()
+                    }
+                    self.managedKeys = MonitorDatabase.shared.listManagedKeys()
+                    self.keyImportName = ""
+                    let clipNote = clearClipboardOnSuccess ? "，并已清空剪贴板" : ""
+                    self.statusMessage = "私钥「\(saved.name)」已加密入库（\(saved.fingerprintSHA256)）\(clipNote)"
+                case .needsPassphrase(let encryptedBytes):
+                    self.presentPassphraseImportSheet(
+                        keyName: finalName,
+                        sourceDescription: clearClipboardOnSuccess ? "剪贴板" : "粘贴文本",
+                        encryptedPEMData: encryptedBytes,
+                        clearClipboardOnSuccess: clearClipboardOnSuccess
+                    )
                 }
-                self.managedKeys = MonitorDatabase.shared.listManagedKeys()
-                self.keyImportName = ""
-                let clipNote = clearClipboardOnSuccess ? "，并已清空剪贴板" : ""
-                self.statusMessage = "私钥「\(saved.name)」已加密入库（\(saved.fingerprintSHA256)）\(clipNote)"
             } catch {
+                VaultCrypto.zeroMemory(&data)
                 self.statusMessage = error.localizedDescription
             }
             self.isBusy = false
@@ -491,10 +624,10 @@ public final class SettingsEditorViewModel: ObservableObject {
                 let text: String
                 if let kcPath = PrivateSSHAgent.parseAppleKeychainReference(from: pem) {
                     text = """
-                    [macOS Data Protection Keychain 硬件保护模式]
-                    加密私钥文件：\(kcPath)
+                    [旧版外部路径引用记录 · 待迁移]
+                    原磁盘路径：\(kcPath)
                     公钥指纹：\(key.fingerprintSHA256)
-                    说明：此私钥以随机口令加密保存于磁盘，口令仅存于 Apple 系统数据保护钥匙串（Secure Enclave），应用数据库内不保存明文私钥。
+                    说明：当前版本已将所有私钥统一以明文 PEM 形态经 AES-256-GCM 存入内置数据库，不再依赖 ~/.ssh/ 外部文件。请撤销此条目后重新导入（支持输入口令一次性解密转存）或生成专用 Ed25519 密钥。
                     """
                 } else {
                     text = String(data: pem, encoding: .utf8) ?? ""
@@ -1069,15 +1202,18 @@ public struct SettingsRootView: View {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("托管 SSH 私钥库（Keychain + AES-256-GCM · 仅按需加载至内存 Agent）")
+                        Text("托管 SSH 私钥库（Keychain + AES-256-GCM · 自包含加密存储）")
                             .font(.system(size: 13, weight: .semibold))
                         Spacer()
+                        Button("生成专用 Ed25519 密钥") { editor.generateDedicatedEd25519Key() }
+                            .disabled(editor.isBusy)
+                            .controlSize(.small)
                         Button("从文件导入私钥...") { editor.importKeyFromFilePanel() }
                             .disabled(editor.isBusy)
                             .controlSize(.small)
                     }
 
-                    Text("说明：后台监控仅按需加载“已启用主机”引用的私钥（30 分钟 TTL，锁屏/休眠自动清空）；Touch ID 仅用于保护下方私钥预览。")
+                    Text("说明：所有导入或生成的私钥均以解密后的 PEM 形态经 AES-256-GCM（Keychain 256-bit 主密钥）存入内置数据库，导入后彻底脱离 ~/.ssh/ 磁盘文件依赖（支持导入带口令私钥一次性解密转存，不修改原文件）。后台仅按需加载已启用主机引用的私钥（30 分钟 TTL，锁屏/休眠自动清空）。")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
 
@@ -1098,6 +1234,9 @@ public struct SettingsRootView: View {
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
+                                Button("复制公钥") { editor.copyPublicKey(key) }
+                                    .disabled(editor.isBusy)
+                                    .controlSize(.small)
                                 Button("Touch ID 临时查看") { editor.revealManagedKeyWithBiometrics(key) }
                                     .disabled(editor.isBusy)
                                     .controlSize(.small)
@@ -1260,6 +1399,10 @@ public struct SettingsRootView: View {
                 }
             }
             .padding(18)
+        }
+        .sheet(item: $editor.passphraseSheetVM) { sheetVM in
+            PassphraseImportSheetView(vm: sheetVM)
+                .frame(width: 440)
         }
     }
 
@@ -1595,5 +1738,141 @@ public struct OnboardingImportView: View {
             .padding(16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - Passphrase Prompt Sheet for Encrypted PEM Import
+
+@MainActor
+public final class PassphraseImportSheetViewModel: ObservableObject, Identifiable {
+    public let id = UUID()
+    public let keyName: String
+    public let sourceDescription: String
+    private var encryptedPEMData: Data
+    private let clearClipboardOnSuccess: Bool
+    private let onImported: (ManagedSSHKey, Bool) -> Void
+    private let onCancel: () -> Void
+
+    @Published public var passphrase: String = ""
+    @Published public var errorMessage: String? = nil
+    @Published public var isSubmitting: Bool = false
+
+    public init(
+        keyName: String,
+        sourceDescription: String,
+        encryptedPEMData: Data,
+        clearClipboardOnSuccess: Bool,
+        onImported: @escaping (ManagedSSHKey, Bool) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.keyName = keyName
+        self.sourceDescription = sourceDescription
+        self.encryptedPEMData = encryptedPEMData
+        self.clearClipboardOnSuccess = clearClipboardOnSuccess
+        self.onImported = onImported
+        self.onCancel = onCancel
+    }
+
+    public func zeroAndClear() {
+        passphrase = ""
+        errorMessage = nil
+        VaultCrypto.zeroMemory(&encryptedPEMData)
+    }
+
+    public func submit() {
+        let entered = passphrase
+        guard !entered.isEmpty else {
+            errorMessage = "请输入私钥口令"
+            return
+        }
+        isSubmitting = true
+        errorMessage = nil
+        let pemCopy = encryptedPEMData
+        let name = keyName
+        let clearClip = clearClipboardOnSuccess
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let saved: ManagedSSHKey = try await Task.detached(priority: .userInitiated) {
+                    var raw = pemCopy
+                    defer { VaultCrypto.zeroMemory(&raw) }
+                    let inspected = try PrivateSSHAgent.shared.inspectPEMData(raw, passphrase: entered)
+                    var payload = inspected.storagePayload
+                    defer { VaultCrypto.zeroMemory(&payload) }
+                    return try MonitorDatabase.shared.storeEncryptedKey(
+                        name: name,
+                        keyType: inspected.keyType,
+                        publicKey: inspected.publicKey,
+                        fingerprintSHA256: inspected.fingerprintSHA256,
+                        pemData: payload
+                    )
+                }.value
+                if clearClip {
+                    NSPasteboard.general.clearContents()
+                }
+                self.isSubmitting = false
+                self.zeroAndClear()
+                self.onImported(saved, clearClip)
+            } catch {
+                self.isSubmitting = false
+                self.passphrase = ""
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func cancel() {
+        zeroAndClear()
+        onCancel()
+    }
+}
+
+public struct PassphraseImportSheetView: View {
+    @ObservedObject var vm: PassphraseImportSheetViewModel
+
+    public init(vm: PassphraseImportSheetViewModel) {
+        self.vm = vm
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "key.viewfinder")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(.orange)
+                Text("解密并转存受口令保护的私钥")
+                    .font(.system(size: 14.5, weight: .semibold))
+            }
+
+            Text("私钥「\(vm.keyName)」（来源：\(vm.sourceDescription)）受口令保护。请输入口令以一次性解密为无口令 PEM 并经 AES-256-GCM 加密存入内置数据库；本操作不会保存口令，也不会修改磁盘上的原始私钥文件。")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            SecureField("输入私钥口令", text: $vm.passphrase)
+                .textFieldStyle(.roundedBorder)
+                .disabled(vm.isSubmitting)
+                .onSubmit { vm.submit() }
+
+            if let err = vm.errorMessage {
+                Text(err)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") { vm.cancel() }
+                    .disabled(vm.isSubmitting)
+                    .keyboardShortcut(.cancelAction)
+                Button(vm.isSubmitting ? "正在解密入库..." : "解密并加密入库") { vm.submit() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(vm.isSubmitting || vm.passphrase.isEmpty)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
     }
 }
