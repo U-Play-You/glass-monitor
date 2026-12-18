@@ -388,6 +388,7 @@ public final class MonitorDatabase: @unchecked Sendable {
             "    KnownHostsCommand none",
             "    HashKnownHosts no",
             "    GlobalKnownHostsFile /dev/null",
+            "    HostKeyAlgorithms rsa-sha2-512,rsa-sha2-256",
             "    LogLevel ERROR",
             "",
         ]

@@ -240,7 +240,7 @@ public final class SettingsEditorViewModel: ObservableObject {
                 parts.append("加密迁移 \(newlyImportedKeys) 把私钥并关联 \(linkedServers) 台")
             }
             if importedFPs > 0 {
-                parts.append("从 known_hosts 导入 \(importedFPs) 条 ED25519 指纹")
+                parts.append("从 known_hosts 导入 \(importedFPs) 条 RSA 指纹")
             }
             if let fpErr = fpError {
                 parts.append("指纹导入失败（\(fpErr)）")
@@ -297,7 +297,7 @@ public final class SettingsEditorViewModel: ObservableObject {
         let server = servers[idx]
         let isolate = settings.isolateSSHConfig
         isBusy = true
-        statusMessage = "正在解析并扫描 \(server.sshHost) 的 ssh-ed25519 主机指纹..."
+        statusMessage = "正在解析并扫描 \(server.sshHost) 的 ssh-rsa 主机指纹..."
         Task { [weak self] in
             guard let self else { return }
             let ep = await SSHTelemetryClient.shared.resolveEndpoint(for: server, isolateSSHConfig: isolate)
@@ -403,17 +403,17 @@ public final class SettingsEditorViewModel: ObservableObject {
         }
     }
 
-    public func generateDedicatedEd25519Key() {
+    public func generateDedicatedECDSAP384Key() {
         let customName = keyImportName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalName = customName.isEmpty ? "monitor-ed25519-\(managedKeys.count + 1)" : customName
+        let finalName = customName.isEmpty ? "monitor-p384-\(managedKeys.count + 1)" : customName
         isBusy = true
-        statusMessage = "正在内置加密库中生成专用 Ed25519 密钥「\(finalName)」..."
+        statusMessage = "正在内置加密库中生成专用 ECDSA P-384 密钥「\(finalName)」..."
 
         Task { [weak self] in
             guard let self else { return }
             do {
                 let saved: ManagedSSHKey = try await Task.detached(priority: .userInitiated) {
-                    let generated = try PrivateSSHAgent.shared.generateDedicatedEd25519Key(comment: "glassmonitor-\(finalName)")
+                    let generated = try PrivateSSHAgent.shared.generateDedicatedECDSAP384Key(comment: "glassmonitor-\(finalName)")
                     var payload = generated.storagePayload
                     defer { VaultCrypto.zeroMemory(&payload) }
                     return try MonitorDatabase.shared.storeEncryptedKey(
@@ -627,7 +627,7 @@ public final class SettingsEditorViewModel: ObservableObject {
                     [旧版外部路径引用记录 · 待迁移]
                     原磁盘路径：\(kcPath)
                     公钥指纹：\(key.fingerprintSHA256)
-                    说明：当前版本已将所有私钥统一以明文 PEM 形态经 AES-256-GCM 存入内置数据库，不再依赖 ~/.ssh/ 外部文件。请撤销此条目后重新导入（支持输入口令一次性解密转存）或生成专用 Ed25519 密钥。
+                    说明：当前版本已将所有私钥统一以明文 PEM 形态经 AES-256-GCM 存入内置数据库，不再依赖 ~/.ssh/ 外部文件。请撤销此条目后重新导入（支持输入口令一次性解密转存）或生成专用 ECDSA P-384 密钥。
                     """
                 } else {
                     text = String(data: pem, encoding: .utf8) ?? ""
@@ -676,7 +676,7 @@ public final class SettingsEditorViewModel: ObservableObject {
             return
         }
         isBusy = true
-        statusMessage = "正在扫描 \(host):\(port) 的 ssh-ed25519 公钥指纹..."
+        statusMessage = "正在扫描 \(host):\(port) 的 ssh-rsa 公钥指纹..."
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -718,13 +718,13 @@ public final class SettingsEditorViewModel: ObservableObject {
             let fpText = diffs.first?.candidate.fingerprintSHA256 ?? ""
             self.scannedDiffs = []
             self.scannedTrustRevision = nil
-            self.statusMessage = "✅ 指纹已存在：该主机 ssh-ed25519 指纹已人工核对并信任（\(fpText)），无需重复添加"
+            self.statusMessage = "✅ 指纹已存在：该主机 ssh-rsa 指纹已人工核对并信任（\(fpText)），无需重复添加"
         } else if !diffs.isEmpty && diffs.allSatisfy({ $0.existingMatch != nil && !$0.isKeyChanged }) {
             self.scannedDiffs = diffs
             self.statusMessage = "该指纹此前通过 TOFU 记录，可核对 SHA256 后点击信任入库升级为人工核对"
         } else {
             self.scannedDiffs = diffs
-            self.statusMessage = "扫描到 \(diffs.count) 条 ssh-ed25519 指纹，请通过独立渠道核对 SHA256 后点击信任入库"
+            self.statusMessage = "扫描到 \(diffs.count) 条 ssh-rsa 指纹，请通过独立渠道核对 SHA256 后点击信任入库"
         }
     }
 
@@ -1059,7 +1059,7 @@ public struct SettingsRootView: View {
                         Text("主机连接配置")
                             .font(.system(size: 13.5, weight: .semibold))
                         Spacer()
-                        Button("扫描 ED25519 指纹") { editor.scanFingerprintForSelectedServer() }
+                        Button("扫描 RSA 指纹") { editor.scanFingerprintForSelectedServer() }
                             .disabled(editor.isBusy)
                             .controlSize(.small)
 
@@ -1114,7 +1114,7 @@ public struct SettingsRootView: View {
 
                         if editor.servers[idx].managedKeyId == nil {
                             formRow("外部私钥路径（可选）") {
-                                TextField("例如：~/.ssh/id_ed25519", text: optionalStringBinding(idx: idx, keyPath: \.identityFile))
+                                TextField("例如：~/.ssh/id_ecdsa", text: optionalStringBinding(idx: idx, keyPath: \.identityFile))
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(.body, design: .monospaced))
                             }
@@ -1205,7 +1205,7 @@ public struct SettingsRootView: View {
                         Text("托管 SSH 私钥库（Keychain + AES-256-GCM · 自包含加密存储）")
                             .font(.system(size: 13, weight: .semibold))
                         Spacer()
-                        Button("生成专用 Ed25519 密钥") { editor.generateDedicatedEd25519Key() }
+                        Button("生成专用 P-384 密钥") { editor.generateDedicatedECDSAP384Key() }
                             .disabled(editor.isBusy)
                             .controlSize(.small)
                         Button("从文件导入私钥...") { editor.importKeyFromFilePanel() }
@@ -1272,7 +1272,7 @@ public struct SettingsRootView: View {
 
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
-                            TextField("私钥别名（可选，例如 prod-ed25519）", text: $editor.keyImportName)
+                            TextField("私钥别名（可选，例如 prod-p384）", text: $editor.keyImportName)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 230)
                             Button("从剪贴板直接加密入库") { editor.importKeyFromClipboard() }
@@ -1318,7 +1318,7 @@ public struct SettingsRootView: View {
                             .textFieldStyle(.roundedBorder)
                             .font(.system(.body, design: .monospaced))
                             .frame(width: 72)
-                        Button("扫描 ED25519 指纹") { editor.scanManualHostFingerprint() }
+                        Button("扫描 RSA 指纹") { editor.scanManualHostFingerprint() }
                             .disabled(editor.isBusy)
                             .controlSize(.small)
                     }
@@ -1542,7 +1542,7 @@ public final class OnboardingImportViewModel: ObservableObject, Identifiable {
             )
         }
         self.items = mapped
-        // Open settings automatically after first launch only if some selected hosts still lack known_hosts ED25519 fingerprints.
+        // Open settings automatically after first launch only if some selected hosts still lack known_hosts RSA fingerprints.
         let anyMissingFP = mapped.contains { $0.selected && $0.detectedFingerprint == nil }
         self.openVaultAfterImport = isFirstLaunch && anyMissingFP
     }
@@ -1656,7 +1656,7 @@ public struct OnboardingImportView: View {
                                         Image(systemName: "checkmark.shield.fill")
                                             .font(.system(size: 10))
                                             .foregroundStyle(.green)
-                                        Text("ED25519")
+                                        Text("RSA")
                                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                                             .foregroundStyle(.secondary)
                                     }
@@ -1704,7 +1704,7 @@ public struct OnboardingImportView: View {
                     .font(.system(size: 12))
                     .disabled(vm.isBusy)
 
-                Toggle("默认从 ~/.ssh/known_hosts 导入所选主机的 ssh-ed25519 主机指纹（HMAC 校验保护）", isOn: $vm.importKnownHostsFingerprints)
+                Toggle("默认从 ~/.ssh/known_hosts 导入所选主机的 ssh-rsa 主机指纹（HMAC 校验保护）", isOn: $vm.importKnownHostsFingerprints)
                     .font(.system(size: 12))
                     .disabled(vm.isBusy)
 
