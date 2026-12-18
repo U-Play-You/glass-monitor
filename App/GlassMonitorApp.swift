@@ -809,7 +809,7 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
 
                     if openSettingsAfter {
                         self.openSettingsWindow()
-                        self.settingsEditor?.statusMessage = "已导入 \(finalServers.count) 台主机、加密迁移 \(newlyImportedKeys) 把私钥（关联 \(linkedServers) 台）、导入 \(importedFPs) 条 ED25519 指纹"
+                        self.settingsEditor?.statusMessage = "已导入 \(finalServers.count) 台主机、加密迁移 \(newlyImportedKeys) 把私钥（关联 \(linkedServers) 台）、导入 \(importedFPs) 条 RSA 指纹"
                     }
                 }
             },

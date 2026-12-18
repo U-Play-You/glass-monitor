@@ -453,10 +453,10 @@ public final class PrivateSSHAgent: @unchecked Sendable {
         }
     }
 
-    /// Generate a brand-new dedicated `ssh-ed25519` keypair ephemerally inside the private runtime dir,
+    /// Generate a brand-new dedicated `ecdsa-sha2-nistp384` keypair ephemerally inside the private runtime dir,
     /// read its unencrypted PEM into memory, securely shred & unlink all temp files, and return it
     /// for AES-256-GCM vault storage (never touches `~/.ssh/`).
-    public func generateDedicatedEd25519Key(comment: String = "glassmonitor") throws -> InspectedSSHKey {
+    public func generateDedicatedECDSAP384Key(comment: String = "glassmonitor") throws -> InspectedSSHKey {
         try SecureFS.ensurePrivateDirectory(SecureFS.agentRuntimeDirectory, excludeFromBackup: true)
         let token = VaultCrypto.shortHexHash("\(getpid())|\(UUID().uuidString)", bytes: 6)
         let keyURL = SecureFS.agentRuntimeDirectory.appendingPathComponent("gen-\(token)")
@@ -474,13 +474,13 @@ public final class PrivateSSHAgent: @unchecked Sendable {
 
         let res = BoundedProcessRunner.runSync(
             executable: "/usr/bin/ssh-keygen",
-            arguments: ["-q", "-t", "ed25519", "-N", "", "-C", effectiveComment, "-f", keyURL.path],
+            arguments: ["-q", "-t", "ecdsa", "-b", "384", "-N", "", "-C", effectiveComment, "-f", keyURL.path],
             env: ["PATH": "/usr/bin:/bin"],
             timeoutSeconds: 6.0
         )
         guard res.exitCode == 0 else {
             let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw PrivateSSHAgentError.keyImportFailed(err.isEmpty ? "ssh-keygen 生成 Ed25519 密钥失败" : err)
+            throw PrivateSSHAgentError.keyImportFailed(err.isEmpty ? "ssh-keygen 生成 ECDSA P-384 密钥失败" : err)
         }
 
         var pem = try Data(contentsOf: keyURL)
@@ -589,7 +589,7 @@ public final class PrivateSSHAgent: @unchecked Sendable {
     private func addDecryptedPayloadLocked(_ payload: inout Data, toSock sock: String) throws {
         if let legacyPath = Self.parseAppleKeychainReference(from: payload) {
             throw PrivateSSHAgentError.agentSyncFailed(
-                "检测到旧版外部路径引用（\(legacyPath)），当前版本已统一将私钥存于内置加密库；请撤销后重新导入（支持输入口令自动解密转存）或生成专用 Ed25519 密钥"
+                "检测到旧版外部路径引用（\(legacyPath)），当前版本已统一将私钥存于内置加密库；请撤销后重新导入（支持输入口令自动解密转存）或生成专用 ECDSA P-384 密钥"
             )
         }
 
@@ -693,7 +693,7 @@ public final class PrivateSSHAgent: @unchecked Sendable {
         }
         let res = await BoundedProcessRunner.runAsync(
             executable: "/usr/bin/ssh-keyscan",
-            arguments: ["-T", "4", "-t", "ed25519", "-p", "\(port)", "--", host],
+            arguments: ["-T", "4", "-t", "rsa", "-p", "\(port)", "--", host],
             env: ["PATH": "/usr/bin:/bin"],
             timeoutSeconds: 7.0,
             maxStdoutBytes: 65_536,
@@ -710,7 +710,7 @@ public final class PrivateSSHAgent: @unchecked Sendable {
             guard parts.count >= 3 else { continue }
             let keyType = String(parts[1])
             let pubB64 = String(parts[2])
-            guard keyType == "ssh-ed25519",
+            guard keyType == "ssh-rsa",
                   SSHInputValidator.isSafeKeyType(keyType),
                   SSHInputValidator.isSafePublicKeyBase64(pubB64),
                   let sha = VaultCrypto.sshFingerprintSHA256(publicKeyLine: "\(keyType) \(pubB64)") else { continue }
@@ -725,14 +725,14 @@ public final class PrivateSSHAgent: @unchecked Sendable {
             ))
         }
         if out.isEmpty {
-            throw PrivateSSHAgentError.scanFailed("未扫描到 ssh-ed25519 主机公钥（目标不可达、端口错误或主机未启用 ED25519）")
+            throw PrivateSSHAgentError.scanFailed("未扫描到 ssh-rsa 主机公钥（目标不可达、端口错误或主机未启用 RSA）")
         }
         return out
     }
 
-    /// Look up an existing `ssh-ed25519` host public key in `~/.ssh/known_hosts` using `ssh-keygen -F`
+    /// Look up an existing `ssh-rsa` host public key in `~/.ssh/known_hosts` using `ssh-keygen -F`
     /// (supports both plaintext and `HashKnownHosts` hashed entries; skips `@revoked` and `@cert-authority`).
-    public func lookupED25519FingerprintInUserKnownHosts(
+    public func lookupRSAFingerprintInUserKnownHosts(
         host: String,
         port: Int,
         isHostKeyAlias: Bool
@@ -767,7 +767,7 @@ public final class PrivateSSHAgent: @unchecked Sendable {
             guard parts.count >= 3 else { continue }
             let keyType = String(parts[1])
             let pubB64 = String(parts[2])
-            guard keyType == "ssh-ed25519",
+            guard keyType == "ssh-rsa",
                   SSHInputValidator.isSafePublicKeyBase64(pubB64),
                   let sha = VaultCrypto.sshFingerprintSHA256(publicKeyLine: "\(keyType) \(pubB64)") else {
                 continue
@@ -1057,7 +1057,7 @@ public enum SSHKeyMigrator {
             let isAlias = (srv.hostKeyAlias?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             let lookupHost = isAlias ? (srv.hostKeyAlias ?? srv.effectiveHostname) : srv.effectiveHostname
             let lookupPort = (srv.port.map { (1...65535).contains($0) ? $0 : 22 }) ?? 22
-            let detectedFP = await PrivateSSHAgent.shared.lookupED25519FingerprintInUserKnownHosts(
+            let detectedFP = await PrivateSSHAgent.shared.lookupRSAFingerprintInUserKnownHosts(
                 host: lookupHost,
                 port: lookupPort,
                 isHostKeyAlias: isAlias
@@ -1072,7 +1072,7 @@ public enum SSHKeyMigrator {
         return results
     }
 
-    /// Persist user-selected `~/.ssh/known_hosts` ED25519 fingerprints into the HMAC-verified SQLite trust store,
+    /// Persist user-selected `~/.ssh/known_hosts` RSA fingerprints into the HMAC-verified SQLite trust store,
     /// skipping any `(host, port, isHostKeyAlias, keyType)` that already exists in SQLite (never overwrites existing trust).
     public static func importKnownHostsFingerprints(_ candidates: [TrustedHostFingerprint]) throws -> Int {
         guard !candidates.isEmpty else { return 0 }
@@ -1081,7 +1081,7 @@ public enum SSHKeyMigrator {
 
         var seenNew: Set<String> = []
         var toInsert: [TrustedHostFingerprint] = []
-        for fp in candidates where fp.keyType == "ssh-ed25519" {
+        for fp in candidates where fp.keyType == "ssh-rsa" {
             let slot = "\(fp.host)|\(fp.port)|\(fp.isHostKeyAlias ? 1 : 0)|\(fp.keyType)"
             if !existingSlots.contains(slot), seenNew.insert(slot).inserted {
                 toInsert.append(fp)
