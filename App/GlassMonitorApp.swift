@@ -307,6 +307,7 @@ final class GlassMonitorViewModel: ObservableObject {
 @MainActor
 final class PointerTrackerState: ObservableObject {
     @Published var location: CGPoint? = nil
+    @Published var isPointerInside: Bool = false
     @Published var isRefreshHovered: Bool = false
 }
 
@@ -359,10 +360,15 @@ private struct DesktopCardRootView: View {
         }
         .coordinateSpace(name: "glassCard")
         .environment(\.glassPointerLocation, pointerState.location)
+        .environment(\.glassPointerIntensity, pointerState.isPointerInside ? 1.0 : 0.0)
         .overlay {
             GeometryReader { geo in
                 if let pt = pointerState.location, geo.size.width > 0, geo.size.height > 0 {
                     let center = UnitPoint(x: pt.x / geo.size.width, y: pt.y / geo.size.height)
+                    let edgeInset = min(max(0, pt.x), max(0, geo.size.width - pt.x), max(0, pt.y), max(0, geo.size.height - pt.y))
+                    let tEdge = min(max(Double(edgeInset / 18.0), 0), 1)
+                    let edgeFactor = 0.42 + 0.58 * (tEdge * tEdge * (3 - 2 * tEdge))
+                    let active = pointerState.isPointerInside
                     RoundedRectangle(cornerRadius: 28, style: .continuous)
                         .strokeBorder(
                             RadialGradient(
@@ -377,6 +383,8 @@ private struct DesktopCardRootView: View {
                             ),
                             lineWidth: 1.25
                         )
+                        .opacity(active ? edgeFactor : 0.0)
+                        .animation(.easeOut(duration: active ? 0.26 : 0.36), value: active)
                         .allowsHitTesting(false)
                 }
             }
@@ -435,16 +443,20 @@ private struct DesktopCardRootView: View {
                 GeometryReader { geo in
                     let frame = geo.frame(in: .named("glassCard"))
                     let localPt = pointerState.location.map { CGPoint(x: $0.x - frame.minX, y: $0.y - frame.minY) }
-                    if let lp = localPt,
-                       frame.width > 0, frame.height > 0,
-                       lp.x > -48 && lp.x < frame.width + 48 && lp.y > -48 && lp.y < frame.height + 48 {
+                    if let lp = localPt, frame.width > 0, frame.height > 0 {
+                        let dx = lp.x - frame.width * 0.5
+                        let dy = lp.y - frame.height * 0.5
+                        let dist = max(0, hypot(dx, dy) - min(frame.width, frame.height) * 0.5)
+                        let raw = min(max(Double(1 - dist / 48), 0), 1)
+                        let proximity = raw * raw * (3 - 2 * raw)
+                        let active = pointerState.isPointerInside
                         let center = UnitPoint(x: lp.x / frame.width, y: lp.y / frame.height)
                         Circle()
                             .strokeBorder(
                                 RadialGradient(
                                     colors: [
-                                        Color.white.opacity(pointerState.isRefreshHovered ? 0.85 : 0.45),
-                                        Color.white.opacity(pointerState.isRefreshHovered ? 0.25 : 0.08),
+                                        Color.white.opacity(pointerState.isRefreshHovered ? 0.85 : 0.52),
+                                        Color.white.opacity(pointerState.isRefreshHovered ? 0.25 : 0.10),
                                         Color.clear
                                     ],
                                     center: center,
@@ -453,6 +465,8 @@ private struct DesktopCardRootView: View {
                                 ),
                                 lineWidth: pointerState.isRefreshHovered ? 1.15 : 0.85
                             )
+                            .opacity(active ? proximity : 0.0)
+                            .animation(.easeOut(duration: active ? 0.24 : 0.34), value: active)
                             .allowsHitTesting(false)
                     }
                 }
@@ -598,7 +612,19 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
         container.autoresizingMask = [.width, .height]
         container.wantsLayer = true
         container.layer?.backgroundColor = NSColor.clear.cgColor
-        container.onPointerChange = { [weak self] pt in self?.pointerState.location = pt }
+        container.onPointerChange = { [weak self] pt in
+            guard let self else { return }
+            if let pt {
+                self.pointerState.location = pt
+                if !self.pointerState.isPointerInside {
+                    self.pointerState.isPointerInside = true
+                }
+            } else {
+                if self.pointerState.isPointerInside {
+                    self.pointerState.isPointerInside = false
+                }
+            }
+        }
 
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: bounds)

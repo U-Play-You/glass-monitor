@@ -72,18 +72,18 @@ public final class SSHTelemetryClient: @unchecked Sendable {
         let activeServers = servers.filter(\.enabled)
         if activeServers.isEmpty {
             // R-03: Always clear private ssh-agent & ControlMasters when all servers are disabled!
-            try? PrivateSSHAgent.shared.syncActiveKeys(activeKeyIds: [])
+            _ = try? PrivateSSHAgent.shared.syncActiveKeys(activeKeyIds: [])
             teardownAllControlMasters()
             return DemoSnapshotFactory.makeDemoSnapshot(refreshCount: refreshCount)
         }
 
         let neededKeyIds = Set(activeServers.compactMap(\.managedKeyId).filter { !$0.isEmpty })
-        let agentSyncError: String? = {
+        let agentSyncOutcome: (globalError: String?, failedByKeyId: [String: String]) = {
             do {
-                try PrivateSSHAgent.shared.syncActiveKeys(activeKeyIds: neededKeyIds)
-                return nil
+                let failed = try PrivateSSHAgent.shared.syncActiveKeys(activeKeyIds: neededKeyIds)
+                return (nil, failed)
             } catch {
-                return error.localizedDescription
+                return (error.localizedDescription, [:])
             }
         }()
 
@@ -109,7 +109,8 @@ public final class SSHTelemetryClient: @unchecked Sendable {
                     if Task.isCancelled || VaultCrypto.shared.isVaultLocked {
                         return (idx, self.offlineMetrics(server: server, settings: settings, latencyMs: nil, error: "已锁定或取消"))
                     }
-                    if let keyId = server.managedKeyId, !keyId.isEmpty, let syncErr = agentSyncError {
+                    if let keyId = server.managedKeyId, !keyId.isEmpty,
+                       let syncErr = agentSyncOutcome.globalError ?? agentSyncOutcome.failedByKeyId[keyId] {
                         return (idx, self.offlineMetrics(server: server, settings: settings, latencyMs: nil, error: syncErr))
                     }
                     let m = await self.probeServer(
@@ -153,7 +154,7 @@ public final class SSHTelemetryClient: @unchecked Sendable {
                     .compactMap(\.managedKeyId)
                     .filter { !$0.isEmpty }
             )
-            try? PrivateSSHAgent.shared.syncActiveKeys(activeKeyIds: activeKeyIds)
+            _ = try? PrivateSSHAgent.shared.syncActiveKeys(activeKeyIds: activeKeyIds)
         }
 
         if let keyId = server.managedKeyId, !keyId.isEmpty {

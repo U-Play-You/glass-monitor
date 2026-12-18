@@ -77,15 +77,30 @@ private struct GlassPointerLocationKey: EnvironmentKey {
     static let defaultValue: CGPoint? = nil
 }
 
+private struct GlassPointerIntensityKey: EnvironmentKey {
+    static let defaultValue: Double = 0.0
+}
+
 public extension EnvironmentValues {
     var glassPointerLocation: CGPoint? {
         get { self[GlassPointerLocationKey.self] }
         set { self[GlassPointerLocationKey.self] = newValue }
     }
+
+    var glassPointerIntensity: Double {
+        get { self[GlassPointerIntensityKey.self] }
+        set { self[GlassPointerIntensityKey.self] = newValue }
+    }
+}
+
+private func smoothstep01(_ x: CGFloat) -> Double {
+    let t = min(max(Double(x), 0), 1)
+    return t * t * (3 - 2 * t)
 }
 
 private struct LiquidGlassCardModifier: ViewModifier {
     @Environment(\.glassPointerLocation) private var pointer
+    @Environment(\.glassPointerIntensity) private var pointerIntensity
     let cornerRadius: CGFloat
     let isMuted: Bool
 
@@ -99,31 +114,45 @@ private struct LiquidGlassCardModifier: ViewModifier {
                 GeometryReader { geo in
                     let frame = geo.frame(in: .named("glassCard"))
                     let localPt = pointer.map { CGPoint(x: $0.x - frame.minX, y: $0.y - frame.minY) }
-                    let isInside = localPt.map {
-                        $0.x >= 0 && $0.x <= frame.width && $0.y >= 0 && $0.y <= frame.height
-                    } ?? false
 
                     ZStack {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                             .strokeBorder(Color.white.opacity(isMuted ? 0.06 : 0.14), lineWidth: 0.55)
 
-                        if let lp = localPt,
-                           frame.width > 0, frame.height > 0,
-                           lp.x > -105 && lp.x < frame.width + 105 && lp.y > -80 && lp.y < frame.height + 80 {
+                        if let lp = localPt, frame.width > 0, frame.height > 0 {
+                            let dx = max(0, max(-lp.x, lp.x - frame.width))
+                            let dy = max(0, max(-lp.y, lp.y - frame.height))
+                            let dist = hypot(dx, dy)
+                            let proximity: Double = {
+                                if dist > 0 {
+                                    return 0.56 * smoothstep01(1 - dist / 100)
+                                } else {
+                                    let inset = min(lp.x, frame.width - lp.x, lp.y, frame.height - lp.y)
+                                    return 0.56 + 0.44 * smoothstep01(inset / 16)
+                                }
+                            }()
                             let center = UnitPoint(x: lp.x / frame.width, y: lp.y / frame.height)
+                            let radius = 66 + 30 * proximity
+                            let strokeWidth = 0.78 + 0.24 * proximity
+
                             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                                 .strokeBorder(
                                     RadialGradient(
                                         colors: [
-                                            Color.white.opacity(isInside ? 0.60 : 0.30),
-                                            Color.white.opacity(isInside ? 0.18 : 0.07),
+                                            Color.white.opacity(0.60),
+                                            Color.white.opacity(0.18),
                                             Color.clear
                                         ],
                                         center: center,
                                         startRadius: 0,
-                                        endRadius: isInside ? 95 : 68
+                                        endRadius: radius
                                     ),
-                                    lineWidth: isInside ? 1.0 : 0.8
+                                    lineWidth: strokeWidth
+                                )
+                                .opacity(proximity * pointerIntensity)
+                                .animation(
+                                    .easeOut(duration: pointerIntensity > 0.5 ? 0.26 : 0.36),
+                                    value: pointerIntensity
                                 )
                         }
                     }
