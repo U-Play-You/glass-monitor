@@ -43,27 +43,6 @@ public final class SSHTelemetryClient: @unchecked Sendable {
 
     public func invalidateEndpointCache() {}
 
-    public func teardownAllControlMasters() {
-        let ctlDir = SecureFS.controlSocketDirectory
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: ctlDir,
-            includingPropertiesForKeys: nil
-        ) else { return }
-
-        for entry in entries {
-            guard SecureFS.verifyPrivateSocket(entry.path) else { continue }
-            _ = BoundedProcessRunner.runSync(
-                executable: "/usr/bin/ssh",
-                arguments: ["-F", "/dev/null", "-S", entry.path, "-O", "exit", "--", "placeholder"],
-                env: ["PATH": "/usr/bin:/bin"],
-                timeoutSeconds: 2.0,
-                maxStdoutBytes: 4096,
-                maxStderrBytes: 4096
-            )
-            try? FileManager.default.removeItem(at: entry)
-        }
-    }
-
     public func fetchSnapshot(
         servers: [ServerConfig],
         settings: AppSettings,
@@ -71,9 +50,8 @@ public final class SSHTelemetryClient: @unchecked Sendable {
     ) async -> MonitorSnapshot {
         let activeServers = servers.filter(\.enabled)
         if activeServers.isEmpty {
-            // R-03: Always shut down private ssh-agent & ControlMasters when all servers are disabled!
+            // R-03: Always shut down private ssh-agent when all servers are disabled!
             PrivateSSHAgent.shared.shutdown()
-            teardownAllControlMasters()
             return DemoSnapshotFactory.makeDemoSnapshot(refreshCount: refreshCount)
         }
 
@@ -104,8 +82,6 @@ public final class SSHTelemetryClient: @unchecked Sendable {
             managedConfigResult = .failure(error)
         }
 
-        let trustRevision = MonitorDatabase.shared.currentTrustRevision()
-
         let results: [(Int, ServerMetrics)] = await withTaskGroup(of: (Int, ServerMetrics).self) { group in
             for (idx, server) in activeServers.enumerated() {
                 group.addTask {
@@ -121,8 +97,6 @@ public final class SSHTelemetryClient: @unchecked Sendable {
                         settings: settings,
                         knownHostsResult: knownHostsResult,
                         managedConfigResult: managedConfigResult,
-                        trustRevision: trustRevision,
-                        allowControlMaster: settings.useControlMaster,
                         recordMetrics: true
                     )
                     return (idx, m)
@@ -147,7 +121,7 @@ public final class SSHTelemetryClient: @unchecked Sendable {
         return snapshot
     }
 
-    /// Independent read-only connection test: never reuses ControlMaster, never records metrics,
+    /// Independent read-only connection test: never records metrics,
     /// and cleans up any temporarily loaded key that isn't referenced by an enabled server (R-03).
     public func testConnection(server: ServerConfig, settings: AppSettings) async -> SSHProbeResult {
         let agentActivity = PrivateSSHAgent.shared.beginActivity()
@@ -188,14 +162,11 @@ public final class SSHTelemetryClient: @unchecked Sendable {
             managedConfigResult = .failure(error)
         }
 
-        let trustRevision = MonitorDatabase.shared.currentTrustRevision()
         let m = await probeServer(
             server,
             settings: settings,
             knownHostsResult: knownHostsResult,
             managedConfigResult: managedConfigResult,
-            trustRevision: trustRevision,
-            allowControlMaster: false,
             recordMetrics: false
         )
         if m.status == .online {
@@ -228,8 +199,6 @@ public final class SSHTelemetryClient: @unchecked Sendable {
         settings: AppSettings,
         knownHostsResult: Result<(url: URL, verifiedFingerprints: [TrustedHostFingerprint]), Error>,
         managedConfigResult: Result<URL, Error>,
-        trustRevision: Int,
-        allowControlMaster: Bool,
         recordMetrics: Bool
     ) async -> ServerMetrics {
         guard SSHInputValidator.isSafeHostOrAlias(server.effectiveHostname) else {
@@ -263,8 +232,6 @@ public final class SSHTelemetryClient: @unchecked Sendable {
             settings: settings,
             knownHostsResult: knownHostsResult,
             managedConfigResult: managedConfigResult,
-            trustRevision: trustRevision,
-            allowControlMaster: allowControlMaster,
             fastSingleSample: useFastDelta
         )
         let latencyMs = await latencyTask
@@ -464,8 +431,6 @@ public final class SSHTelemetryClient: @unchecked Sendable {
         settings: AppSettings,
         knownHostsResult: Result<(url: URL, verifiedFingerprints: [TrustedHostFingerprint]), Error>,
         managedConfigResult: Result<URL, Error>,
-        trustRevision: Int,
-        allowControlMaster: Bool,
         fastSingleSample: Bool
     ) async -> Result<ParsedMetrics, SSHError> {
         let timeoutSec = max(3, min(settings.sshTimeoutSeconds, 30))
@@ -536,36 +501,7 @@ public final class SSHTelemetryClient: @unchecked Sendable {
             }
         }
 
-        if allowControlMaster {
-            do {
-                try SecureFS.ensurePrivateDirectory(SecureFS.controlSocketDirectory, excludeFromBackup: true)
-                let scopeKey = [
-                    server.id,
-                    resolved.hostname,
-                    resolved.hostKeyAlias ?? "",
-                    "\(resolved.port)",
-                    resolved.effectiveUser ?? "",
-                    server.managedKeyId ?? server.identityFile ?? "",
-                    settings.strictHostKeyChecking ? "S1" : "S0",
-                    settings.isolateSSHConfig ? "I1" : "I0",
-                    "R\(trustRevision)",
-                ].joined(separator: "|")
-                let ctlName = "c-\(VaultCrypto.shortHexHash(scopeKey, bytes: 6))"
-                let ctlPath = SecureFS.controlSocketDirectory.appendingPathComponent(ctlName).path
-                try SecureFS.validateSocketPathLength(ctlPath, reserveTempSuffixBytes: 17)
-                args.append(contentsOf: [
-                    "-o", "ControlMaster=auto",
-                    "-o", "ControlPath=\(ctlPath)",
-                    "-o", "ControlPersist=15m",
-                    "-o", "ServerAliveInterval=30",
-                    "-o", "ServerAliveCountMax=2",
-                ])
-            } catch {
-                args.append(contentsOf: ["-o", "ControlMaster=no", "-o", "ControlPath=none"])
-            }
-        } else {
-            args.append(contentsOf: ["-o", "ControlMaster=no", "-o", "ControlPath=none"])
-        }
+        args.append(contentsOf: ["-o", "ControlMaster=no", "-o", "ControlPath=none"])
 
         var env: [String: String] = [
             "PATH": "/usr/bin:/bin",

@@ -99,6 +99,7 @@ final class GlassMonitorViewModel: ObservableObject {
     var onSnapshotUpdated: (() -> Void)?
     var onVaultLocked: (() -> Void)?
     var onOnboardingCandidatesReady: (([DiscoveredSSHHostCandidate]) -> Void)?
+    var onOpenMainInterfaceReady: (() -> Void)?
 
     private var timer: DispatchSourceTimer?
     private var refreshTask: Task<Void, Never>?
@@ -127,7 +128,7 @@ final class GlassMonitorViewModel: ObservableObject {
         rescheduleTimer()
     }
 
-    func startAfterLaunch() {
+    func startAfterLaunch(openMainOnReady: Bool) {
         if !MonitorDatabase.shared.hasCompletedInitialSSHConfigBootstrap() {
             let initialServers = servers
             let initialSettings = settings
@@ -144,6 +145,9 @@ final class GlassMonitorViewModel: ObservableObject {
                         try? MonitorDatabase.shared.markInitialSSHConfigBootstrapCompleted()
                         _ = try? MonitorDatabase.shared.writeManagedSSHConfigFile(for: [])
                         self.refreshNow()
+                        if openMainOnReady {
+                            self.onOpenMainInterfaceReady?()
+                        }
                     }
                 }
             } else {
@@ -161,11 +165,17 @@ final class GlassMonitorViewModel: ObservableObject {
                         fputs("[GlassMonitor] Initial ~/.ssh/config bootstrap error: \(error.localizedDescription)\n", stderr)
                     }
                     self.refreshNow()
+                    if openMainOnReady {
+                        self.onOpenMainInterfaceReady?()
+                    }
                 }
             }
         } else {
             _ = try? MonitorDatabase.shared.writeManagedSSHConfigFile(for: servers)
             refreshNow()
+            if openMainOnReady {
+                onOpenMainInterfaceReady?()
+            }
         }
     }
 
@@ -201,7 +211,6 @@ final class GlassMonitorViewModel: ObservableObject {
 
         lifecycleQueue.async {
             PrivateSSHAgent.shared.shutdown()
-            SSHTelemetryClient.shared.teardownAllControlMasters()
         }
     }
 
@@ -212,7 +221,6 @@ final class GlassMonitorViewModel: ObservableObject {
         guard !isPausedForSleepOrLock else { return }
 
         lifecycleQueue.async { [weak self] in
-            SSHTelemetryClient.shared.teardownAllControlMasters()
             Task { @MainActor [weak self] in
                 guard let self, !self.isPausedForSleepOrLock else { return }
                 VaultCrypto.shared.unlockVault()
@@ -495,22 +503,52 @@ private final class DesktopGlassPanel: NSPanel {
 
 @MainActor
 final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    static let reopenNotificationName = Notification.Name("com.uplayyou.glassmonitor.openMainWindow")
+
     private let vm = GlassMonitorViewModel()
     private let pointerState = PointerTrackerState()
     private var panel: DesktopGlassPanel?
     private var glassViewRef: NSView?
-    private var statusItem: NSStatusItem?
     private var settingsWindow: NSWindow?
     private var settingsEditor: SettingsEditorViewModel?
     private var onboardingWindow: NSWindow?
     private var onboardingVM: OnboardingImportViewModel?
+    private let silentBackgroundLaunch: Bool
+
+    init(silentBackgroundLaunch: Bool) {
+        self.silentBackgroundLaunch = silentBackgroundLaunch
+        super.init()
+    }
+
+    nonisolated static func wasLaunchedAsLoginItem() -> Bool {
+        let kCoreEventClass: AEEventClass = 0x61657674 // 'aevt'
+        let kAEOpenApplication: AEEventID = 0x6F617070 // 'oapp'
+        let keyAEPropData: AEKeyword = 0x70726F70      // 'prop'
+        let keyAELaunchedAsLogInItem: DescType = 0x6C676974 // 'lgit'
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              event.eventClass == kCoreEventClass,
+              event.eventID == kAEOpenApplication,
+              let prop = event.paramDescriptor(forKeyword: keyAEPropData) else {
+            return false
+        }
+        return prop.enumCodeValue == keyAELaunchedAsLogInItem
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let shouldStartSilently = silentBackgroundLaunch || Self.wasLaunchedAsLoginItem()
         NSApp.setActivationPolicy(.accessory)
         setupMainMenu()
         vm.onSnapshotUpdated = { [weak self] in
             self?.syncPanelSizeToContent(animated: true)
-            self?.rebuildMenu()
+        }
+        DistributedNotificationCenter.default().addObserver(
+            forName: Self.reopenNotificationName,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.openMainInterface()
+            }
         }
         vm.onVaultLocked = { [weak self] in
             self?.settingsEditor?.clearSensitiveState()
@@ -518,9 +556,20 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
         vm.onOnboardingCandidatesReady = { [weak self] candidates in
             self?.presentOnboardingWindow(candidates: candidates)
         }
+        vm.onOpenMainInterfaceReady = { [weak self] in
+            self?.openMainInterface()
+        }
         setupPanel()
-        setupStatusBarItem()
-        vm.startAfterLaunch()
+        vm.startAfterLaunch(openMainOnReady: !shouldStartSilently)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        openMainInterface()
+        return true
+    }
+
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        buildQuickActionMenu(includeQuit: false)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -535,14 +584,32 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
 
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: "Glass Monitor")
+        let prefsItem = NSMenuItem(title: "管理主机与密钥库...", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        prefsItem.target = self
+        appMenu.addItem(prefsItem)
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "退出 Glass Monitor", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
+        let fileMenuItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "文件")
+        let refreshItem = NSMenuItem(title: "立即刷新", action: #selector(menuRefresh), keyEquivalent: "r")
+        refreshItem.target = self
+        fileMenu.addItem(refreshItem)
+        fileMenu.addItem(.separator())
+        let closeItem = NSMenuItem(title: "关闭窗口", action: #selector(menuCloseWindow(_:)), keyEquivalent: "w")
+        closeItem.target = self
+        fileMenu.addItem(closeItem)
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
+
         let editMenuItem = NSMenuItem()
         let editMenu = NSMenu(title: "编辑")
         editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
-        editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        let redoItem = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
@@ -551,7 +618,14 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
         NSApp.mainMenu = mainMenu
+        NSApp.windowsMenu = windowMenu
     }
 
     private func currentTargetSize() -> CGSize {
@@ -578,6 +652,8 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
         p.backgroundColor = .clear
         p.appearance = NSAppearance(named: .darkAqua)
         p.hasShadow = false
+        p.hidesOnDeactivate = false
+        p.canHide = false
         p.acceptsMouseMovedEvents = true
         p.isMovableByWindowBackground = !vm.isLocked
         p.delegate = self
@@ -670,21 +746,18 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
         } else {
             rebuildGlassContent()
         }
-        rebuildMenu()
     }
 
     private func applySize(_ sz: DesktopWidgetSize) {
         vm.widgetSize = sz
         DesktopPrefs.widgetSize = sz
         syncPanelSizeToContent(animated: true)
-        rebuildMenu()
     }
 
     private func toggleLock() {
         vm.isLocked.toggle()
         DesktopPrefs.isLocked = vm.isLocked
         panel?.isMovableByWindowBackground = !vm.isLocked
-        rebuildMenu()
     }
 
     private func resetPosition() {
@@ -704,6 +777,7 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
         if let win = notification.object as? NSWindow, win === settingsWindow {
             settingsEditor?.isWindowVisible = false
             settingsEditor?.clearSensitiveState()
+            syncActivationPolicyAfterWindowClose()
         } else if let win = notification.object as? NSWindow, win === onboardingWindow {
             onboardingWindow = nil
             onboardingVM = nil
@@ -712,7 +786,82 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
                 _ = try? MonitorDatabase.shared.writeManagedSSHConfigFile(for: vm.servers)
                 vm.refreshNow()
             }
+            syncActivationPolicyAfterWindowClose()
         }
+    }
+
+    private func promoteToRegularDockApp() {
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        NSApp.unhide(nil)
+    }
+
+    private func presentWindowOnActiveSpace(_ win: NSWindow) {
+        promoteToRegularDockApp()
+        DispatchQueue.main.async { [weak win] in
+            guard let win else { return }
+            if NSApp.activationPolicy() != .regular {
+                NSApp.setActivationPolicy(.regular)
+            }
+            NSApp.unhide(nil)
+            if win.isMiniaturized {
+                win.deminiaturize(nil)
+            }
+            var addedMoveToActiveSpace = false
+            if !win.isOnActiveSpace {
+                if win.isVisible {
+                    win.orderOut(nil)
+                }
+                if !win.collectionBehavior.contains(.moveToActiveSpace) {
+                    win.collectionBehavior.insert(.moveToActiveSpace)
+                    addedMoveToActiveSpace = true
+                }
+            }
+            win.orderFrontRegardless()
+            NSApp.activate(ignoringOtherApps: true)
+            win.makeKeyAndOrderFront(nil)
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(45)) { [weak win] in
+                guard let win else { return }
+                if addedMoveToActiveSpace {
+                    win.collectionBehavior.remove(.moveToActiveSpace)
+                }
+                if win.isVisible && (!NSApp.isActive || !win.isKeyWindow) {
+                    win.orderFrontRegardless()
+                    NSApp.activate(ignoringOtherApps: true)
+                    win.makeKeyAndOrderFront(nil)
+                }
+            }
+        }
+    }
+
+    private func syncActivationPolicyAfterWindowClose() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let hasVisibleMainUI = (self.settingsWindow?.isVisible == true) || (self.onboardingWindow?.isVisible == true)
+            if hasVisibleMainUI {
+                if NSApp.activationPolicy() != .regular {
+                    NSApp.setActivationPolicy(.regular)
+                }
+            } else {
+                if NSApp.activationPolicy() != .accessory {
+                    NSApp.setActivationPolicy(.accessory)
+                }
+                if NSApp.isActive {
+                    NSApp.deactivate()
+                }
+                self.panel?.orderFront(nil)
+            }
+        }
+    }
+
+    private func openMainInterface() {
+        if let ob = onboardingWindow, ob.isVisible {
+            presentWindowOnActiveSpace(ob)
+            return
+        }
+        openSettingsWindow()
     }
 
     private func installFrostedContent<V: View>(_ rootView: V, in window: NSWindow) {
@@ -750,8 +899,7 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func presentOnboardingWindow(candidates: [DiscoveredSSHHostCandidate]) {
         if let existing = onboardingWindow {
-            NSApp.activate(ignoringOtherApps: true)
-            existing.makeKeyAndOrderFront(nil)
+            presentWindowOnActiveSpace(existing)
             return
         }
 
@@ -805,11 +953,12 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
                     self.onboardingVM = nil
 
                     self.vm.applyUpdated(servers: finalServers, settings: curSettings)
-                    self.rebuildMenu()
 
                     if openSettingsAfter {
                         self.openSettingsWindow()
                         self.settingsEditor?.statusMessage = "已导入 \(finalServers.count) 台主机、加密迁移 \(newlyImportedKeys) 把私钥（关联 \(linkedServers) 台）、导入 \(importedFPs) 条 RSA 指纹"
+                    } else {
+                        self.syncActivationPolicyAfterWindowClose()
                     }
                 }
             },
@@ -821,6 +970,7 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
                 self.onboardingWindow = nil
                 self.onboardingVM = nil
                 self.vm.refreshNow()
+                self.syncActivationPolicyAfterWindowClose()
             }
         )
         self.onboardingVM = obVM
@@ -842,8 +992,7 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
         installFrostedContent(OnboardingImportView(vm: obVM), in: win)
         self.onboardingWindow = win
 
-        NSApp.activate(ignoringOtherApps: true)
-        win.makeKeyAndOrderFront(nil)
+        presentWindowOnActiveSpace(win)
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -856,8 +1005,7 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
         if let existing = settingsWindow {
             settingsEditor?.reloadFromDatabase()
             settingsEditor?.isWindowVisible = true
-            NSApp.activate(ignoringOtherApps: true)
-            existing.makeKeyAndOrderFront(nil)
+            presentWindowOnActiveSpace(existing)
             return
         }
 
@@ -866,17 +1014,17 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
             settings: MonitorDatabase.shared.loadSettings()
         ) { [weak self] servers, settings in
             self?.vm.applyUpdated(servers: servers, settings: settings)
-            self?.rebuildMenu()
         }
         editor.isWindowVisible = true
         editor.onBringWindowToFront = { [weak self] in
-            NSApp.activate(ignoringOtherApps: true)
-            self?.settingsWindow?.makeKeyAndOrderFront(nil)
+            if let win = self?.settingsWindow {
+                self?.presentWindowOnActiveSpace(win)
+            }
         }
         self.settingsEditor = editor
 
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 880, height: 640),
+            contentRect: NSRect(x: 0, y: 0, width: 920, height: 640),
             styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -885,7 +1033,7 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
         win.titlebarAppearsTransparent = true
         win.isOpaque = false
         win.backgroundColor = .clear
-        win.minSize = NSSize(width: 860, height: 610)
+        win.minSize = NSSize(width: 900, height: 610)
         win.center()
         win.isReleasedWhenClosed = false
         win.hidesOnDeactivate = false
@@ -893,29 +1041,16 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
         installFrostedContent(SettingsRootView(editor: editor), in: win)
         self.settingsWindow = win
 
-        NSApp.activate(ignoringOtherApps: true)
-        win.makeKeyAndOrderFront(nil)
+        presentWindowOnActiveSpace(win)
     }
 
-    private func setupStatusBarItem() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let btn = item.button {
-            let img = NSImage(systemSymbolName: "server.rack", accessibilityDescription: "Glass Monitor")
-            img?.isTemplate = true
-            btn.image = img
-            btn.toolTip = "Glass Monitor"
-        }
-        self.statusItem = item
-        rebuildMenu()
-    }
-
-    private func rebuildMenu() {
+    private func buildQuickActionMenu(includeQuit: Bool) -> NSMenu {
         let menu = NSMenu()
-        let refreshItem = NSMenuItem(title: "立即刷新", action: #selector(menuRefresh), keyEquivalent: "r")
+        let refreshItem = NSMenuItem(title: "立即刷新", action: #selector(menuRefresh), keyEquivalent: "")
         refreshItem.target = self
         menu.addItem(refreshItem)
 
-        let settingsItem = NSMenuItem(title: "管理主机与密钥库...", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        let settingsItem = NSMenuItem(title: "管理主机与密钥库...", action: #selector(menuOpenSettings), keyEquivalent: "")
         settingsItem.target = self
         menu.addItem(settingsItem)
         menu.addItem(.separator())
@@ -954,13 +1089,14 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
         let resetItem = NSMenuItem(title: "重置到桌面右上角", action: #selector(menuResetPos), keyEquivalent: "")
         resetItem.target = self
         menu.addItem(resetItem)
-        menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "退出 Glass Monitor", action: #selector(menuQuit), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
-
-        statusItem?.menu = menu
+        if includeQuit {
+            menu.addItem(.separator())
+            let quitItem = NSMenuItem(title: "退出 Glass Monitor", action: #selector(menuQuit), keyEquivalent: "")
+            quitItem.target = self
+            menu.addItem(quitItem)
+        }
+        return menu
     }
 
     @objc private func menuRefresh() { vm.refreshNow() }
@@ -968,6 +1104,31 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
     @objc private func menuToggleLock() { toggleLock() }
     @objc private func menuResetPos() { resetPosition() }
     @objc private func menuQuit() { NSApp.terminate(nil) }
+
+    @objc private func menuCloseWindow(_ sender: Any?) {
+        if let ob = onboardingWindow, ob.isVisible {
+            if ob.attachedSheet == nil {
+                ob.performClose(sender)
+            }
+            return
+        }
+        if let sw = settingsWindow, sw.isVisible {
+            if sw.attachedSheet != nil {
+                if let pSheet = settingsEditor?.passphraseSheetVM, !pSheet.isSubmitting {
+                    pSheet.cancel()
+                    return
+                }
+                if let iSheet = settingsEditor?.importSheetVM, !iSheet.isBusy {
+                    iSheet.cancel()
+                    return
+                }
+                return
+            }
+            sw.performClose(sender)
+            return
+        }
+        NSApp.keyWindow?.performClose(sender)
+    }
 
     @objc private func menuSelectGlass(_ sender: NSMenuItem) {
         if let raw = sender.representedObject as? String, let style = DesktopGlassStyle(rawValue: raw) {
@@ -984,7 +1145,6 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
     @objc private func menuSelectInterval(_ sender: NSMenuItem) {
         if let interval = RefreshInterval(rawValue: sender.tag) {
             vm.setRefreshInterval(interval)
-            rebuildMenu()
         }
     }
 }
@@ -1017,16 +1177,29 @@ enum GlassMonitorLifecycle {
         }
         guard shouldRun else { return }
         VaultCrypto.shared.lockVault()
-        SSHTelemetryClient.shared.teardownAllControlMasters()
         PrivateSSHAgent.shared.shutdown()
         MonitorDatabase.shared.checkpointForShutdown()
         SecureFS.cleanupInstanceRuntimeDirectory()
     }
 }
 
+@_silgen_name("ptrace")
+private func gm_sys_ptrace(_ request: CInt, _ pid: pid_t, _ addr: UnsafeMutableRawPointer?, _ data: CInt) -> CInt
+
 @main
 enum GlassMonitorMain {
+    private static func hardenProcessRuntime() {
+        Darwin.signal(SIGPIPE, SIG_IGN)
+        var zeroCore = rlimit(rlim_cur: 0, rlim_max: 0)
+        _ = setrlimit(RLIMIT_CORE, &zeroCore)
+        #if !DEBUG
+        let ptDenyAttach: CInt = 31 // PT_DENY_ATTACH
+        _ = gm_sys_ptrace(ptDenyAttach, 0, nil, 0)
+        #endif
+    }
+
     static func main() {
+        hardenProcessRuntime()
         if CommandLine.arguments.contains("--migrate-keys") {
             SecureFS.acquireInstanceRuntimeLock()
             GlassMonitorLifecycle.installSignalHandlers()
@@ -1054,7 +1227,18 @@ enum GlassMonitorMain {
             exit(exitCode)
         }
 
+        let args = Set(CommandLine.arguments.dropFirst())
+        let silentBackgroundLaunch = args.contains("--background") || args.contains("--silent")
         guard SecureFS.acquireSingleAppInstanceLock() else {
+            if !silentBackgroundLaunch {
+                DistributedNotificationCenter.default().postNotificationName(
+                    GlassMonitorController.reopenNotificationName,
+                    object: nil,
+                    userInfo: nil,
+                    deliverImmediately: true
+                )
+                usleep(35_000)
+            }
             exit(0)
         }
         SecureFS.acquireInstanceRuntimeLock()
@@ -1064,7 +1248,7 @@ enum GlassMonitorMain {
         }
 
         let app = NSApplication.shared
-        let delegate = GlassMonitorController()
+        let delegate = GlassMonitorController(silentBackgroundLaunch: silentBackgroundLaunch)
         app.delegate = delegate
         withExtendedLifetime(delegate) {
             app.run()

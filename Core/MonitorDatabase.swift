@@ -342,7 +342,6 @@ public final class MonitorDatabase: @unchecked Sendable {
             let interval = Int(map["refreshInterval"] ?? "").flatMap(RefreshInterval.init(rawValue:)) ?? .tenMinutes
             let mode = map["trafficMode"].flatMap(TrafficMode.init(rawValue:)) ?? .egressOnly
             let timeout = Int(map["sshTimeoutSeconds"] ?? "") ?? 6
-            let useCtl = (map["useControlMaster"] ?? "1") != "0"
             let strictHK = (map["strictHostKeyChecking"] ?? "1") != "0"
             let isolateCfg = (map["isolateSSHConfig"] ?? "1") != "0"
 
@@ -350,7 +349,6 @@ public final class MonitorDatabase: @unchecked Sendable {
                 refreshInterval: interval,
                 trafficMode: mode,
                 sshTimeoutSeconds: max(3, min(timeout, 30)),
-                useControlMaster: useCtl,
                 strictHostKeyChecking: strictHK,
                 isolateSSHConfig: isolateCfg
             )
@@ -397,6 +395,8 @@ public final class MonitorDatabase: @unchecked Sendable {
             "    KnownHostsCommand none",
             "    HashKnownHosts no",
             "    GlobalKnownHostsFile /dev/null",
+            "    ControlMaster no",
+            "    ControlPath none",
             "    HostKeyAlgorithms rsa-sha2-512,rsa-sha2-256",
             "    LogLevel ERROR",
             "",
@@ -456,11 +456,11 @@ public final class MonitorDatabase: @unchecked Sendable {
     }
 
     private func saveSettingsOn(_ db: OpaquePointer, _ settings: AppSettings) throws {
+        try execOn(db, "DELETE FROM app_settings WHERE key = 'useControlMaster';")
         let pairs: [(String, String)] = [
             ("refreshInterval", "\(settings.refreshInterval.rawValue)"),
             ("trafficMode", settings.trafficMode.rawValue),
             ("sshTimeoutSeconds", "\(max(3, min(settings.sshTimeoutSeconds, 30)))"),
-            ("useControlMaster", settings.useControlMaster ? "1" : "0"),
             ("strictHostKeyChecking", settings.strictHostKeyChecking ? "1" : "0"),
             ("isolateSSHConfig", settings.isolateSSHConfig ? "1" : "0"),
         ]

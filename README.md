@@ -6,8 +6,8 @@
 
 <p align="center">
   <b>面向自托管与云服务器玩家的 macOS 原生液态玻璃无探针桌面监控</b><br />
-  无需在远端机器部署任何探针或暴露主控面板，直接复用隔离加密的 SSH 通道采集 Linux 节点指标，常驻桌面却安静无感。<br />
-  <sub>Native, agentless macOS Liquid Glass desktop server monitor powered by multiplexed SSH &amp; a self-contained Keychain/SQLite encrypted vault.</sub>
+  无需在远端机器部署任何探针或暴露主控面板，直接通过隔离加密的只读短连接 SSH 通道采集 Linux 节点指标，常驻桌面却安静无感。<br />
+  <sub>Native, agentless macOS Liquid Glass desktop server monitor powered by isolated short-lived SSH &amp; a self-contained Keychain/SQLite encrypted vault.</sub>
 </p>
 
 ---
@@ -17,6 +17,7 @@
 >
 > - 本仓库默认标准分支为 **[`main`（Apple Silicon 安全隔区版 / Secure Enclave Edition）](https://github.com/U-Play-You/glass-monitor/tree/main)**：在从 `~/.ssh/config` 迁移导入主机时，`main` 分支**不会复制原有私钥**，而是由本机 **Apple Silicon 安全隔区芯片自动生成独立的 P-384 硬件密钥**（私钥物理不可导出），**并在目标服务器的 `~/.ssh/authorized_keys` 中多放一条绑定 `command="~/.ssh/glassmonitor-probe.sh",restrict` 的只读监控公钥**。
 > - **如果你无法接受在服务器的 `~/.ssh/authorized_keys` 中多放一个密钥**（更倾向于直接将 `~/.ssh` 既有私钥复制加密保存在本地数据库、完全不改动远端 `authorized_keys`），或使用 Intel Mac，请继续使用当前 **`classic` 分支**（可直接下载 [`v1.0.0` Classic 发行版](https://github.com/U-Play-You/glass-monitor/releases/tag/v1.0.0) 或切至 `classic` 分支本地执行 `./build.sh --install`）。
+> - **双分支同步维护说明**：**除非涉及安全隔区（Secure Enclave）以及 `~/.ssh` → 安全隔区受限密钥迁移/生成的专属更新，其余所有功能更新、UI 交互改进与问题修复在 `main` 与 `classic` 双分支一律同步更新**，使用 `classic` 分支不会错过任何通用特性升级。
 
 ---
 
@@ -26,7 +27,7 @@
 
 1. **远端零探针、零面板暴露**：被监控服务器无需安装任何二进制探针或后台服务，仅在低频轮询时通过单条只读 `/proc` 采样指令读取 CPU、内存、实时上下行速率、运行时长与硬件温度。
 2. **自包含加密密钥库、脱离 `~/.ssh` 明文文件**：内置 **SQLite + macOS Keychain + CryptoKit (AES-256-GCM)** 自包含私钥库与 **HKDF-HMAC-SHA256** 完整性校验指纹库；支持库内直接生成监控专用 **ECDSA P-384** 密钥或一次性解密转存既有私钥，导入后不再依赖 `~/.ssh/` 磁盘文件或全局 `ssh_config`。
-3. **按需拉起、空闲零驻留**：私有 `ssh-agent -D` 仅在 SSH 握手瞬间按需拉起，采样结束 **1 秒后自动退场**（日常空闲后台 `0` `ssh-agent` 驻留），配合短路径 `ControlMaster` 安全复用、锁屏/休眠即时锁库断连与孤儿进程启动自愈回收，把存在感降到最低。
+3. **按需拉起、空闲零驻留**：私有 `ssh-agent -D` 仅在 SSH 握手瞬间按需拉起，采样结束 **1 秒后自动退场**，并强制禁用 `ControlMaster` 持久化复用连接（日常空闲后台 `0` `ssh-agent` 且 `0` `ssh [mux]` 驻留），配合锁屏/休眠即时锁库断连与孤儿进程启动自愈回收，把存在感降到最低。
 
 ---
 
@@ -39,8 +40,8 @@
 - **独立受控 `ssh_config` 与零残留生命周期**：
   - 仅在首次启动引导（或手动导入）时只读扫描一次 `~/.ssh/config` 与 `~/.ssh/known_hosts`（支持递归 `Include` 展开），将勾选主机的连接参数、关联私钥与 `ssh-rsa` 指纹持久化入库，随后生成仅含白名单安全指令的私有 `ssh_config`（`0600`，强制 `HostKeyAlgorithms rsa-sha2-512,rsa-sha2-256`，显式禁用 `ForwardAgent`、`ForwardX11`、`PermitLocalCommand`、`KnownHostsCommand`），彻底阻断 `ProxyCommand` / `Match exec` 注入链路。
   - 引用计数按需管理私有 `/usr/bin/ssh-agent -D`：仅在活跃 SSH 操作期间短暂注入已启用主机的私钥，操作完成后 **1 秒自动销毁进程与选择器**；完整拦截 `SIGTERM` / `SIGINT` / `SIGHUP` 优雅收尾，并通过 `O_CLOEXEC` `flock` 实例锁在启动时自动清理任何异常退出遗留的孤儿 `ssh-agent` 与 `gm-*` 临时目录。
-- **OpenSSH `ControlMaster` 复用与双通道智能测速**：
-  - 控制套接字位于 `<TMPDIR>/gm-<8hex>/c/c-<12hex>`（连同 OpenSSH 临时后缀严格校验 `<= 103` 字节，规避 macOS `104` 字节 `sun_path` 上限），按主机身份、`HostKeyAlias` 与信任库版本隔离复用；变更密钥、撤销指纹或锁屏休眠时立即切断旧复用连接。
+- **短连接零驻留与双通道智能测速**：
+  - 强制禁用 OpenSSH `ControlMaster` 持久化连接复用（移除全部复用状态与持久化套接字，后台 `0` `ssh [mux]` 驻留），默认启用 **Hardened Runtime（`--options runtime`）+ `ptrace(PT_DENY_ATTACH)` + `RLIMIT_CORE = 0`** 进程硬化。
   - 优先执行 3 次 ICMP Ping 取均值；若目标主机禁 Ping，自动回退至 3 次绕过系统代理（`NWParameters.preferNoProxies = true`）的直连 TCP 握手测速，物理机 / NAS 节点可切换展示硬件 CPU 温度（`coretemp` / `k10temp` / `thermal_zone`）。
 - **自定义账单重置日与多主机配额进度条**：
   - 基于远端 `/proc/net/dev` 单调增量在本地 SQLite 持续估算周期流量（自动处理网卡计数回绕与系统重启），支持为每台主机独立配置 **每月 1–28 日** 账单重置日、「仅出站（单向）」或「出入双向合计」口径，并支持勾选多台主机在面板底栏堆叠展示月度配额进度条。
@@ -79,7 +80,7 @@ GLASS_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./build.sh --
 ### 2. 导入主机与密钥
 
 1. **首次启动引导**：首次运行会自动只读扫描一次 `~/.ssh/config` 与 `~/.ssh/known_hosts`，勾选需要监控的服务器后即可一键将主机配置、关联私钥与 `ssh-rsa` 指纹加密迁入本地 SQLite 库。
-2. **日常管理**：右键桌面浮窗或点击顶部菜单栏机架图标 →「**管理主机与密钥库...**」，即可新增主机、生成或导入专用 **ECDSA P-384** 私钥、在线扫描核对 **`ssh-rsa`** 主机指纹，以及切换 5 / 10 / 15 / 30 / 60 分钟低频自动刷新周期。
+2. **日常管理**：在 `/Applications` 或启动台中双击 **Glass Monitor**（或右键桌面浮窗 →「**管理主机与密钥库...**」）即可打开主界面（打开期间常驻程序坞 Dock，按 `Cmd+W` 关闭后自动退回纯桌面浮窗后台态，不占用程序坞与顶部菜单栏），即可新增主机、生成或导入专用 **ECDSA P-384** 私钥、在线扫描核对 **`ssh-rsa`** 主机指纹，以及切换 5 / 10 / 15 / 30 / 60 分钟低频自动刷新周期。
 
 ---
 

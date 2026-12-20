@@ -34,7 +34,6 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var refreshInterval: RefreshInterval
     public var trafficMode: TrafficMode
     public var sshTimeoutSeconds: Int
-    public var useControlMaster: Bool
     public var strictHostKeyChecking: Bool
     /// Kept for settings compatibility; runtime SSH always uses the app-managed `ssh_config` isolated from `~/.ssh/config`.
     public var isolateSSHConfig: Bool
@@ -43,14 +42,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
         refreshInterval: RefreshInterval = .tenMinutes,
         trafficMode: TrafficMode = .egressOnly,
         sshTimeoutSeconds: Int = 6,
-        useControlMaster: Bool = true,
         strictHostKeyChecking: Bool = true,
         isolateSSHConfig: Bool = true
     ) {
         self.refreshInterval = refreshInterval
         self.trafficMode = trafficMode
         self.sshTimeoutSeconds = sshTimeoutSeconds
-        self.useControlMaster = useControlMaster
         self.strictHostKeyChecking = strictHostKeyChecking
         self.isolateSSHConfig = isolateSSHConfig
     }

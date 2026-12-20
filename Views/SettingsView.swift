@@ -576,10 +576,6 @@ public final class SettingsEditorViewModel: ObservableObject {
             guard let self else { return }
             do {
                 try await Task.detached(priority: .userInitiated) {
-                    defer {
-                        // R-06: Always tear down ControlMasters even if agent sync throws!
-                        SSHTelemetryClient.shared.teardownAllControlMasters()
-                    }
                     try MonitorDatabase.shared.deleteManagedKey(id: key.id)
                     try PrivateSSHAgent.shared.syncActiveKeys(activeKeyIds: activeAfterDelete)
                 }.value
@@ -587,7 +583,7 @@ public final class SettingsEditorViewModel: ObservableObject {
                     self.servers[i].managedKeyId = nil
                 }
                 self.managedKeys = MonitorDatabase.shared.listManagedKeys()
-                self.statusMessage = "已确认从加密数据库、私有 ssh-agent 与复用会话中撤销私钥「\(key.name)」"
+                self.statusMessage = "已确认从加密数据库与私有 ssh-agent 中撤销私钥「\(key.name)」"
             } catch {
                 self.managedKeys = MonitorDatabase.shared.listManagedKeys()
                 self.statusMessage = "撤销私钥失败：\(error.localizedDescription)"
@@ -758,14 +754,13 @@ public final class SettingsEditorViewModel: ObservableObject {
                 let updatedList: [TrustedHostFingerprint] = try await Task.detached(priority: .userInitiated) {
                     try MonitorDatabase.shared.upsertHostFingerprintsBatch(toInsert, expectedTrustRevision: expectedRev)
                     _ = try MonitorDatabase.shared.writeControlledKnownHostsFile()
-                    SSHTelemetryClient.shared.teardownAllControlMasters()
                     return try MonitorDatabase.shared.listVerifiedHostFingerprints()
                 }.value
                 self.fingerprints = updatedList
                 self.scannedDiffs = []
                 self.scannedTrustRevision = nil
                 self.expectedFingerprintInput = ""
-                self.statusMessage = "已原子写入 \(toInsert.count) 条受 HMAC 保护的主机指纹（已失效旧复用连接）"
+                self.statusMessage = "已原子写入 \(toInsert.count) 条受 HMAC 保护的主机指纹"
             } catch {
                 self.statusMessage = "指纹入库失败：\(error.localizedDescription)"
             }
@@ -781,11 +776,10 @@ public final class SettingsEditorViewModel: ObservableObject {
                 let updatedList: [TrustedHostFingerprint] = try await Task.detached(priority: .userInitiated) {
                     try MonitorDatabase.shared.deleteHostFingerprint(id: fp.id)
                     _ = try MonitorDatabase.shared.writeControlledKnownHostsFile()
-                    SSHTelemetryClient.shared.teardownAllControlMasters()
                     return try MonitorDatabase.shared.listVerifiedHostFingerprints()
                 }.value
                 self.fingerprints = updatedList
-                self.statusMessage = "已撤销主机指纹并关闭关联复用连接：\(fp.knownHostsTarget) (\(fp.keyType))"
+                self.statusMessage = "已撤销主机指纹：\(fp.knownHostsTarget) (\(fp.keyType))"
             } catch {
                 self.statusMessage = "撤销指纹失败：\(error.localizedDescription)"
             }
@@ -858,7 +852,6 @@ public final class SettingsEditorViewModel: ObservableObject {
                 try await Task.detached(priority: .userInitiated) {
                     try MonitorDatabase.shared.saveSettingsAndServers(settings: snapshotSettings, servers: cleaned)
                     SSHTelemetryClient.shared.invalidateEndpointCache()
-                    SSHTelemetryClient.shared.teardownAllControlMasters()
                 }.value
                 self.servers = cleaned
                 self.onApply(cleaned, snapshotSettings)
@@ -892,42 +885,50 @@ public struct SettingsRootView: View {
                         Text(tab.title).tag(tab)
                     }
                 }
+                .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(width: 210)
+                .fixedSize()
 
-                Spacer()
+                Spacer(minLength: 12)
 
-                HStack(spacing: 5) {
+                HStack(spacing: 6) {
                     Text("刷新周期")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
                     Picker("", selection: $editor.settings.refreshInterval) {
                         ForEach(RefreshInterval.allCases) { iv in
                             Text(iv.displayName).tag(iv)
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 92)
+                    .fixedSize()
                 }
+                .fixedSize()
 
-                HStack(spacing: 5) {
+                HStack(spacing: 6) {
                     Text("流量计费")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
                     Picker("", selection: $editor.settings.trafficMode) {
                         ForEach(TrafficMode.allCases) { m in
                             Text(m.displayName).tag(m)
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 170)
+                    .fixedSize()
                 }
+                .fixedSize()
 
                 Button("定位数据库") { editor.revealDatabaseInFinder() }
                     .controlSize(.small)
+                    .fixedSize()
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .frame(height: 46)
             .background(Color.primary.opacity(0.03))
 
             Divider()
@@ -943,31 +944,35 @@ public struct SettingsRootView: View {
             Divider()
 
             HStack(spacing: 10) {
-                Toggle("SSH 复用", isOn: $editor.settings.useControlMaster)
-                    .font(.system(size: 11.5))
                 Toggle("严格指纹", isOn: $editor.settings.strictHostKeyChecking)
                     .font(.system(size: 11.5))
-                Label("独立 ssh_config", systemImage: "lock.shield")
+                    .fixedSize(horizontal: true, vertical: false)
+                Label("独立 ssh_config · 短连接零驻留", systemImage: "lock.shield")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                    .help("运行时始终使用数据库生成的私有 ssh_config，不读取 ~/.ssh/config")
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .help(Text(verbatim: "运行时始终使用数据库生成的私有 ssh_config（不读取 ~/.ssh/config），禁用 SSH ControlMaster 持久化复用，后台零 ssh [mux] 进程驻留"))
 
                 Spacer(minLength: 8)
 
                 if let msg = editor.statusMessage {
-                    Text(msg)
+                    Text(verbatim: msg)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .frame(maxWidth: 260, alignment: .trailing)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .help(Text(verbatim: msg))
                 }
 
                 Button("保存并立即刷新") { editor.saveAndApply() }
                     .keyboardShortcut("s", modifiers: .command)
                     .buttonStyle(.borderedProminent)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .frame(height: 44)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(item: $editor.importSheetVM) { sheetVM in
@@ -1034,14 +1039,18 @@ public struct SettingsRootView: View {
                         .disabled(editor.selectedIndex == nil || (editor.selectedIndex ?? 0) >= editor.servers.count - 1)
                     }
 
-                    Button("导入 ssh config（默认迁移私钥）") { editor.importFromSSHConfig() }
-                        .disabled(editor.isBusy)
-                        .controlSize(.small)
-                        .frame(maxWidth: .infinity)
+                    Button { editor.importFromSSHConfig() } label: {
+                        Text(verbatim: "从 ~/.ssh/config 导入主机...")
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(editor.isBusy)
+                    .controlSize(.small)
                 }
                 .padding(8)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(width: 215)
+            .frame(minWidth: 215, idealWidth: 215, maxWidth: 215)
 
             Divider()
 
@@ -1181,13 +1190,15 @@ public struct SettingsRootView: View {
                     .foregroundStyle(.secondary)
                 Text("尚未添加监控主机")
                     .font(.system(size: 14, weight: .semibold))
-                Text("点击左下角「+」手动添加，或一键导入 ~/.ssh/config 并自动加密迁移私钥。")
+                Text(verbatim: "点击左下角「+」手动添加，或一键导入 ~/.ssh/config 并自动加密迁移私钥。")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                 HStack(spacing: 10) {
-                    Button("从 ~/.ssh/config 导入并迁移私钥") { editor.importFromSSHConfig() }
-                        .disabled(editor.isBusy)
-                        .buttonStyle(.borderedProminent)
+                    Button { editor.importFromSSHConfig() } label: {
+                        Text(verbatim: "从 ~/.ssh/config 导入并迁移私钥")
+                    }
+                    .disabled(editor.isBusy)
+                    .buttonStyle(.borderedProminent)
                     Button("手动添加主机") { editor.addNewServer() }
                 }
             }
@@ -1213,7 +1224,7 @@ public struct SettingsRootView: View {
                             .controlSize(.small)
                     }
 
-                    Text("说明：所有导入或生成的私钥均以解密后的 PEM 形态经 AES-256-GCM（Keychain 256-bit 主密钥）存入内置数据库，导入后彻底脱离 ~/.ssh/ 磁盘文件依赖（支持导入带口令私钥一次性解密转存，不修改原文件）。后台仅按需加载已启用主机引用的私钥（30 分钟 TTL，锁屏/休眠自动清空）。")
+                    Text(verbatim: "说明：所有导入或生成的私钥均以解密后的 PEM 形态经 AES-256-GCM（Keychain 256-bit 主密钥）存入内置数据库，导入后彻底脱离 ~/.ssh/ 磁盘文件依赖（支持导入带口令私钥一次性解密转存，不修改原文件）。后台仅按需加载已启用主机引用的私钥（握手结束 1 秒后自动回收，锁屏/休眠自动清空）。")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
 
@@ -1531,14 +1542,20 @@ public final class OnboardingImportViewModel: ObservableObject, Identifiable {
         self.isFirstLaunch = isFirstLaunch
         self.onConfirm = onConfirm
         self.onCancel = onCancel
+        let gitHostingDomains: Set<String> = [
+            "github.com", "ssh.github.com", "gitlab.com", "bitbucket.org", "gitee.com", "codeberg.org"
+        ]
         let mapped: [OnboardingHostItem] = candidates.map { c in
-            let exists = existingHostKeys.contains(c.server.sshHost.lowercased())
+            let aliasLower = c.server.sshHost.lowercased()
+            let hostLower = c.server.effectiveHostname.lowercased()
+            let exists = existingHostKeys.contains(aliasLower)
+            let isGitHost = gitHostingDomains.contains(aliasLower) || gitHostingDomains.contains(hostLower)
             return OnboardingHostItem(
                 server: c.server,
                 detectedKeyName: c.detectedKeyName,
                 detectedFingerprint: c.detectedFingerprint,
                 alreadyExists: exists,
-                selected: !exists
+                selected: !exists && !isGitHost
             )
         }
         self.items = mapped
@@ -1590,10 +1607,10 @@ public struct OnboardingImportView: View {
                         .resizable()
                         .interpolation(.high)
                         .frame(width: 28, height: 28)
-                    Text(vm.isFirstLaunch ? "欢迎使用 Glass Monitor · 选择要监控的服务器" : "从 ~/.ssh/config 选择要导入的服务器")
+                    Text(verbatim: vm.isFirstLaunch ? "欢迎使用 Glass Monitor · 选择要监控的服务器" : "从 ~/.ssh/config 选择要导入的服务器")
                         .font(.system(size: 15, weight: .semibold))
                 }
-                Text("已从 ~/.ssh/config 与 ~/.ssh/known_hosts 扫描到以下 \(vm.items.count) 台主机。确认后将把所选主机的配置存入本地数据库并生成独立 ssh_config，后续运行不再读取 ~/.ssh/config。")
+                Text(verbatim: "已从 ~/.ssh/config 与 ~/.ssh/known_hosts 扫描到以下 \(vm.items.count) 台主机。确认后将把所选主机的配置存入本地数据库并生成独立 ssh_config，后续运行不再读取 ~/.ssh/config。")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1705,9 +1722,11 @@ public struct OnboardingImportView: View {
                     .font(.system(size: 12))
                     .disabled(vm.isBusy)
 
-                Toggle("默认从 ~/.ssh/known_hosts 导入所选主机的 ssh-rsa 主机指纹（HMAC 校验保护）", isOn: $vm.importKnownHostsFingerprints)
-                    .font(.system(size: 12))
-                    .disabled(vm.isBusy)
+                Toggle(isOn: $vm.importKnownHostsFingerprints) {
+                    Text(verbatim: "默认从 ~/.ssh/known_hosts 导入所选主机的 ssh-rsa 主机指纹（HMAC 校验保护）")
+                }
+                .font(.system(size: 12))
+                .disabled(vm.isBusy)
 
                 if vm.isFirstLaunch {
                     Toggle("导入完成后打开「管理主机与密钥库」以便微调设置或补扫指纹", isOn: $vm.openVaultAfterImport)
@@ -1715,25 +1734,30 @@ public struct OnboardingImportView: View {
                         .disabled(vm.isBusy)
                 }
 
-                HStack {
+                HStack(spacing: 8) {
                     if let status = vm.statusText {
-                        Text(status)
+                        Text(verbatim: status)
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(Text(verbatim: status))
                     }
-                    Spacer()
+                    Spacer(minLength: 8)
                     Button(vm.isFirstLaunch ? "跳过（稍后手动添加）" : "取消") {
                         vm.cancel()
                     }
                     .disabled(vm.isBusy)
+                    .fixedSize(horizontal: true, vertical: false)
 
                     Button(vm.isBusy ? "正在导入并加密迁移..." : "加入监控（\(vm.selectedCount) 台）") {
                         vm.confirmSelection()
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(vm.selectedCount == 0 || vm.isBusy)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
+                .frame(height: 28)
                 .padding(.top, 4)
             }
             .padding(16)

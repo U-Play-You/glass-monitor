@@ -18,11 +18,13 @@ ARCH="$(/usr/bin/uname -m)"
 TARGET="${ARCH}-apple-macos14.0"
 
 RELEASE_MODE=0
+DEBUG_MODE=0
 DO_INSTALL=0
 INSTALL_ONLY=0
 for arg in "$@"; do
   case "$arg" in
     --release) RELEASE_MODE=1 ;;
+    --debug) DEBUG_MODE=1 ;;
     --install) DO_INSTALL=1 ;;
     --install-only) DO_INSTALL=1; INSTALL_ONLY=1 ;;
     *) echo "Unknown option: $arg" >&2; exit 2 ;;
@@ -61,14 +63,19 @@ SOURCES=(
   "$ROOT_DIR/App/GlassMonitorApp.swift"
 )
 
-echo "==> Compiling ${APP_NAME} (Release Edition)..."
+SWIFTC_OPT_FLAGS=(-O)
+if [[ "$DEBUG_MODE" -eq 1 ]]; then
+  SWIFTC_OPT_FLAGS=(-Onone -g -DDEBUG)
+fi
+
+echo "==> Compiling ${APP_NAME} (Classic Edition, debug=${DEBUG_MODE})..."
 /usr/bin/swiftc \
   -parse-as-library \
   -target "$TARGET" \
   -sdk "$SDKROOT" \
   -module-cache-path "$BUILD_DIR/ModuleCache" \
   -module-name "$APP_NAME" \
-  -O \
+  "${SWIFTC_OPT_FLAGS[@]}" \
   "${SOURCES[@]}" \
   -lsqlite3 \
   -framework SwiftUI \
@@ -99,18 +106,25 @@ if [[ "$RELEASE_MODE" -eq 1 ]]; then
 else
   if [[ -z "$SIGN_IDENTITY" ]]; then
     SIGN_IDENTITY="-"
-    echo "==> Local dev build: using ad-hoc signature '-' (NOT for public distribution)."
+    echo "==> Local build: using ad-hoc signature '-' + Hardened Runtime (debug=${DEBUG_MODE})."
   else
-    echo "==> Local dev build: signing with '$SIGN_IDENTITY'..."
+    echo "==> Local build: signing with '$SIGN_IDENTITY' (debug=${DEBUG_MODE})..."
   fi
-  if [[ "$SIGN_IDENTITY" == "-" ]]; then
-    /usr/bin/codesign --force --sign "-" --identifier "$BUNDLE_ID" "$APP_BUNDLE"
+  if [[ "$DEBUG_MODE" -eq 1 ]]; then
+    /usr/bin/codesign --force --sign "$SIGN_IDENTITY" --identifier "$BUNDLE_ID" "$APP_BUNDLE"
   else
     /usr/bin/codesign --force --options runtime --sign "$SIGN_IDENTITY" --identifier "$BUNDLE_ID" "$APP_BUNDLE"
   fi
 fi
 
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+if [[ "$DEBUG_MODE" -eq 0 ]]; then
+  CODESIGN_INFO="$(/usr/bin/codesign -dvvv "$APP_BUNDLE" 2>&1)"
+  if [[ "$CODESIGN_INFO" != *runtime* ]]; then
+    echo "ERROR: Hardened Runtime flag missing on signed bundle!" >&2
+    exit 1
+  fi
+fi
 echo "==> Build succeeded: $APP_BUNDLE"
 fi
 
@@ -134,6 +148,6 @@ if [[ "$DO_INSTALL" -eq 1 ]]; then
   if [[ -f "$LAUNCH_AGENT_PLIST" && -f "$ROOT_DIR/Resources/${BUNDLE_ID}.plist" ]]; then
     /bin/cp "$ROOT_DIR/Resources/${BUNDLE_ID}.plist" "$LAUNCH_AGENT_PLIST"
   fi
-  /usr/bin/open "$INSTALL_APP"
-  echo "==> Installed and launched: $INSTALL_APP"
+  /usr/bin/open -a "$INSTALL_APP" --args --background
+  echo "==> Installed and launched in background: $INSTALL_APP"
 fi

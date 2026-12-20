@@ -321,7 +321,7 @@ public enum SecureFS {
     private static var appSingletonLockFD: Int32 = -1
 
     /// Per-instance random short directory (`<per-user-TMPDIR>/gm-<8hex>`, capped at 68 UTF-8 bytes)
-    /// so ControlMaster path `<dir>/c/c-<12hex>` + 17-byte OpenSSH temp suffix <= 102 bytes (within macOS 104-byte `sun_path`).
+    /// guaranteed to fit inside macOS's 104-byte `sockaddr_un.sun_path` limit for the private `ssh-agent` socket.
     public static let instanceRuntimeDirectory: URL = {
         let token = VaultCrypto.shortHexHash("\(getpid())|\(UUID().uuidString)", bytes: 4)
         let dirName = "gm-\(token)"
@@ -338,10 +338,6 @@ public enum SecureFS {
             .appendingPathComponent("Library", isDirectory: true)
             .appendingPathComponent("Application Support", isDirectory: true)
             .appendingPathComponent("GlassMonitor", isDirectory: true)
-    }
-
-    public static var controlSocketDirectory: URL {
-        instanceRuntimeDirectory.appendingPathComponent("c", isDirectory: true)
     }
 
     public static var agentRuntimeDirectory: URL {
