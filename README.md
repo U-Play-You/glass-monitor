@@ -10,6 +10,26 @@
   <sub>Native, agentless macOS Liquid Glass desktop server monitor powered by isolated short-lived SSH &amp; a self-contained Keychain/SQLite encrypted vault.</sub>
 </p>
 
+<table align="center">
+  <tr>
+    <th align="center">通透液态玻璃（Liquid Glass · Clear）</th>
+    <th align="center">标准磨砂液态玻璃（Liquid Glass · Regular）</th>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="Resources/Preview-Clear.jpg" height="368" alt="Glass Monitor Clear Liquid Glass Preview" />
+    </td>
+    <td align="center">
+      <img src="Resources/Preview-Regular.jpg" height="368" alt="Glass Monitor Regular Liquid Glass Preview" />
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <sub>macOS 26 原生 <code>NSGlassEffectView</code> 桌面浮窗实机预览：物理机 / PVE 宿主机支持展示硬件 CPU 温度（<code>49°C</code> / <code>43°C</code>），云服务器节点自适应展示 ICMP / 直连 TCP 延迟、在线时长、流量统计、CPU / 内存负载条与实时上下行速率，支持右键一键切换通透与标准两种液态玻璃质感。</sub>
+    </td>
+  </tr>
+</table>
+
 ---
 
 > [!NOTE]
