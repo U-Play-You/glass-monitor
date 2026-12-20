@@ -15,8 +15,8 @@
 > [!NOTE]
 > **分支说明：当前位于 `classic` 普通版分支（直接复制加密保存 `~/.ssh` 既有私钥，不向远端 `authorized_keys` 新增密钥）**
 >
-> - 本仓库默认标准分支为 **[`main`（Apple Silicon 安全隔区版 / Secure Enclave Edition）](https://github.com/U-Play-You/glass-monitor/tree/main)**：在从 `~/.ssh/config` 迁移导入主机时，`main` 分支**不会复制原有私钥**，而是由本机 **Apple Silicon 安全隔区芯片自动生成独立的 P-384 硬件密钥**（私钥物理不可导出），**并在目标服务器的 `~/.ssh/authorized_keys` 中多放一条绑定 `command="~/.ssh/glassmonitor-probe.sh",restrict` 的只读监控公钥**。
-> - **如果你无法接受在服务器的 `~/.ssh/authorized_keys` 中多放一个密钥**（更倾向于直接将 `~/.ssh` 既有私钥复制加密保存在本地数据库、完全不改动远端 `authorized_keys`），或使用 Intel Mac，请继续使用当前 **`classic` 分支**（可直接下载 [`v1.0.0` Classic 发行版](https://github.com/U-Play-You/glass-monitor/releases/tag/v1.0.0) 或切至 `classic` 分支本地执行 `./build.sh --install`）。
+> - 本仓库默认标准分支为 **[`main`（Apple Silicon 安全隔区版 / Secure Enclave Edition）](https://github.com/U-Play-You/glass-monitor/tree/main)**：`main` 分支虽然具备芯片级与协议层安全保障（不会复制本机原有私钥、不在远端创建任何 `.sh` 脚本文件、绝不删除原有登录公钥，而是由本机 **Apple Silicon 安全隔区芯片自动生成独立的 P-384 硬件密钥**），**但需要向目标服务器的 `~/.ssh/authorized_keys` 添加内容**（在已有公钥下方空一行追加一条内联 `command="/bin/sh -c 'head ...'",restrict` 的只读监控公钥）。
+> - **如果你无法接受向服务器的 `~/.ssh/authorized_keys` 添加上述受限监控公钥**（更倾向于直接将 `~/.ssh` 既有私钥复制加密保存在本地数据库、远端 `authorized_keys` 保持 100% 零改动），或使用 Intel Mac，请继续使用当前 **`classic` 分支**（可直接下载 [`v1.0.0` Classic 发行版](https://github.com/U-Play-You/glass-monitor/releases/tag/v1.0.0) 或切至 `classic` 分支本地执行 `./build.sh --install`）。
 > - **双分支同步维护说明**：**除非涉及安全隔区（Secure Enclave）以及 `~/.ssh` → 安全隔区受限密钥迁移/生成的专属更新，其余所有功能更新、UI 交互改进与问题修复在 `main` 与 `classic` 双分支一律同步更新**，使用 `classic` 分支不会错过任何通用特性升级。
 
 ---
@@ -54,8 +54,20 @@
 
 > [!IMPORTANT]
 > - **本地运行环境**：**macOS 14.0 (Sonoma) 及以上**（Apple Silicon 与 Intel Mac 均支持；在 **macOS 26 (Tahoe)+** 上自动启用原生 `NSGlassEffectView` 液态玻璃材质与 `.glass` 控件）；从源码构建仅需安装 Xcode 或 Command Line Tools。
-> - **被监控远端节点**：标准 **Linux** 主机（具备 `/proc/stat`、`/proc/meminfo`、`/proc/net/dev`、`/proc/uptime` 及 POSIX `sh` / `awk`，支持 OpenSSH 密钥认证即可，无需 `root` 权限、无需开放额外端口、无需部署任何远端程序）。
+> - **被监控远端节点**：标准 **Linux** 主机（具备 `/proc/stat`、`/proc/meminfo`、`/proc/net/dev`、`/proc/uptime` 及 POSIX `sh` / `head`，支持 SSH 密钥认证即可，无需 `root` 权限、无需开放额外端口、无需部署任何远端程序或脚本）。
 > - **最小权限建议**：推荐在「管理主机与密钥库 → 密钥与指纹库」中点击 **生成监控专用密钥（ECDSA P-384）**，仅将该公钥写入远端低权限账号的 `~/.ssh/authorized_keys`（可附加 `no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty` 进一步限制用途）。
+
+### 被监控服务器系统适用范围（解析兼容性矩阵）
+
+采集端不依赖 Python、Perl、`jq`、`iproute2`、`sysstat`、`lm-sensors` 或运行时 `awk`，仅通过 POSIX `/bin/sh` + `head` 读取 Linux 内核标准 `/proc` 伪文件系统并传回 Mac 本地由 Swift 原生解析，因此**适用于绝大多数（99%+）Linux 服务器、VPS、虚拟化宿主机、软路由与 NAS**：
+
+| 目标系统类别 | 适用状态 | 覆盖范围与兼容细节 |
+| :--- | :--- | :--- |
+| **主流 Linux 服务器发行版** | **原生完整支持** | Debian、Ubuntu、RHEL / CentOS / Rocky / AlmaLinux / Oracle Linux、Fedora、Amazon Linux 2/2023、Arch、openSUSE / SLES、Gentoo、**NixOS**（已兼容 `/run/current-system/sw/bin`）等（Linux 内核 `2.6` – `6.x+` 全系；`< 3.14` 老内核无 `MemAvailable` 时自动按 `MemFree + Buffers + Cached` 回退估算）。 |
+| **极简 Linux / 容器 / 软路由** | **原生完整支持** | **Alpine Linux**（`ash` + `BusyBox`；无浮点 `sleep 0.25` 时自动回退 `sleep 1`，并由 `/proc/uptime` 内核单调时钟差值精确换算实时网速）、Docker / LXC / Incus / OpenVZ 容器（挂载 `/proc` 即可）、**OpenWrt / iStoreOS / Armbian**（`classic` 分支对 OpenSSH 与精简 Dropbear 均直接兼容；`main` 安全隔区受限密钥需服务端支持 OpenSSH `restrict` 选项，即 **OpenSSH ≥ 7.2**）。 |
+| **虚拟化宿主机与 Linux NAS** | **原生完整支持** | **Proxmox VE (PVE)**、**TrueNAS SCALE**、Unraid、群晖 **Synology DSM**、威联通 **QNAP QTS/QuTS**、飞牛 **fnOS**。单机支持最多约 **510 张网卡**（高密度 Docker / K8s 节点不会因 `veth*` 过多截断物理网卡），默认自动剔除 `lo`、`docker*`、`veth*`、`br-*`、`vmbr*`、`tun*`、`wg*`、`tailscale*` 等虚拟接口防止流量翻倍，亦可在设置中手动指定网卡。 |
+| **CPU 硬件温度采集** | **按硬件条件自适应** | 自动识别物理机 Intel（`coretemp` / `x86_pkg_temp`）、AMD（`k10temp` / `zenpower`）及 ARM64 开发板/软路由（`cpu_thermal` / `soc_thermal` / `thermal_zone0`）；公有云 KVM/Nitro 虚拟机通常不向 Guest 暴露温度传感器，温度项会自动留空并默认展示网络延迟。 |
+| **非 Linux 内核系统** | **不支持** | **FreeBSD / OpenBSD / NetBSD**（含 pfSense、OPNsense、TrueNAS CORE）、**远端 macOS 主机**、**Windows Server (OpenSSH)**、Solaris / illumos 均不提供 Linux 规范的 `/proc/stat`、`/proc/meminfo`、`/proc/net/dev` 接口，暂不支持作为被监控目标节点。 |
 
 ---
 
