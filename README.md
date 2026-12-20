@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>面向自托管与云服务器用户的 macOS 桌面服务器状态浮窗</b><br />
-  无需在远端部署常驻进程或暴露监控面板，依托本机 Apple Silicon 安全隔区硬件私钥与受限只读 SSH 拉取 Linux 节点指标。<br />
+  无需在远端部署常驻进程或暴露监控面板，依托本机 Apple Silicon 安全隔区硬件私钥与受限只读 SSH 拉取 Linux 节点指标！<br />
   <sub>Agentless macOS desktop server monitor using Apple Silicon Secure Enclave P-384 keys, an in-process peer-verified SSH agent, and restricted read-only OpenSSH.</sub>
 </p>
 
@@ -33,7 +33,7 @@
 ---
 
 > [!WARNING]
-> **分支选择说明：`main`（默认安全隔区分支）需要向远端 `~/.ssh/authorized_keys` 追加一条受限只读公钥**
+> **分支选择说明：`main`（默认安全隔区分支）需要向远端 `~/.ssh/authorized_keys` 追加一条受限只读公钥！**
 >
 > - **`main` 分支（Apple Silicon 安全隔区版）的密钥与远端改动边界**：
 >   1. **本机硬件密钥隔离**：从 `~/.ssh/config` 导入主机时，只读取主机连接参数与指纹，不读取也不复制本机 `~/.ssh` 原有的私钥文件，而是由本机 Apple Silicon 安全隔区（Secure Enclave）为每台服务器生成一对独立的 `ecdsa-sha2-nistp384` 硬件密钥。私钥保存在安全隔区内不可导出，经应用进程内的对端校验通道完成签名，不启动外部 `ssh-agent` 子进程。
@@ -43,7 +43,7 @@
 >
 >      command="/bin/sh -c 'PATH=/usr/bin:/bin:/run/current-system/sw/bin:${PATH:-}; head -n 1 /proc/stat /proc/uptime 2>/dev/null; head -n 512 /proc/net/dev /dev/null 2>/dev/null; case ${SSH_ORIGINAL_COMMAND:-} in *fast*) ;; *) sleep 0.25 2>/dev/null || sleep 1; echo ===GM2===; head -n 1 /proc/stat /proc/uptime 2>/dev/null; head -n 512 /proc/net/dev /dev/null 2>/dev/null;; esac; echo ===GM3===; head -n 40 /proc/uptime /proc/meminfo /sys/class/hwmon/hwmon*/name /sys/class/hwmon/hwmon*/temp1_input /sys/class/thermal/thermal_zone0/temp 2>/dev/null; :'",restrict ecdsa-sha2-nistp384 AAAAE2VjZHNh... glassmonitor-se
 >      ```
-> - **如果不希望修改服务器的 `~/.ssh/authorized_keys`**（倾向于将本机 `~/.ssh` 既有私钥加密复制进本地数据库、远端保持零写入），或使用的是无安全隔区的 Intel Mac，请切换到 [`classic` 普通版分支](https://github.com/U-Play-You/glass-monitor/tree/classic)，或直接下载 [`v1.0.0` Classic 发行版](https://github.com/U-Play-You/glass-monitor/releases/tag/v1.0.0)。
+> - **如果不希望修改服务器的 `~/.ssh/authorized_keys`**（倾向于将本机 `~/.ssh` 既有私钥加密复制进本地数据库、远端保持零写入），或使用的是无安全隔区的 Intel Mac，请切换到 [`classic` 普通版分支](https://github.com/U-Play-You/glass-monitor/tree/classic)，或直接下载 [`v1.0.0` Classic 发行版](https://github.com/U-Play-You/glass-monitor/releases/tag/v1.0.0)！
 > - **双分支同步维护**：除安全隔区硬件签名及远端受限密钥生成与部署相关逻辑外，其余功能更新、界面交互改进与问题修复均在 `main` 与 `classic` 分支同步落实。
 
 | 对比维度 | `main` 默认分支（安全隔区版） | [`classic` 普通版分支](https://github.com/U-Play-You/glass-monitor/tree/classic) |
@@ -62,7 +62,7 @@
 
 1. **私钥留在安全隔区内**：每台被监控服务器的 `ecdsa-sha2-nistp384` 私钥在安全隔区内生成并驻留，采用 `unlockedDevice` 策略：设备解锁状态下后台静默轮询不弹窗，锁屏或休眠后硬件层停止签名，应用内存中不存在可导出的 SSH 私钥标量。
 2. **远端无脚本落盘与协议层只读限制**：不在远端服务器存放 `.sh` 脚本，仅在 `~/.ssh/authorized_keys` 中追加一条带 `command="/bin/sh -c 'head ...'",restrict` 约束的公钥。OpenSSH 服务端在协议层直接禁止分配 PTY、禁止端口 / X11 / Agent 转发，并拒绝执行预设 `head` 读取 `/proc` 与 `hwmon` 以外的任何命令；原始文本传回 Mac 后由本地 Swift 代码解析。
-3. **进程内对端校验签名**：不依赖外部 `/usr/bin/ssh-agent` 或 `/usr/bin/ssh-add` 子进程，改用进程内 Unix Domain Socket 服务，通过 XNU 内核 `LOCAL_PEERCRED`、`LOCAL_PEERPID`、`proc_pidpath == "/usr/bin/ssh"` 及 `KERN_PROC_PID` 父进程链核验，只允许当前 `Glass Monitor` 进程直接拉起的 `/usr/bin/ssh` 子进程请求签名，拒绝同用户下其他应用的连接。
+3. **进程内对端校验签名**：不依赖外部 `/usr/bin/ssh-agent` 或 `/usr/bin/ssh-add` 子进程，改用进程内 Unix Domain Socket 服务，通过 XNU 内核 `LOCAL_PEERCRED`、`LOCAL_PEERPID`、`proc_pidpath == "/usr/bin/ssh"` 及 `KERN_PROC_PID` 父进程链核验，只允许当前 `Glass Monitor` 进程直接拉起的 `/usr/bin/ssh` 子进程请求签名，拒绝同用户下其他应用的连接！
 
 ---
 
@@ -140,7 +140,7 @@ GLASS_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./build.sh --
 
 ## 构建者手记
 
-> 很多监控工具为了看清几台机器的状态，往往要先往每台机器里塞进常驻进程、打开新端口，再架起一套需要额外设防的面板。做 Glass Monitor 时，我们只想把链路收窄：私钥留在安全隔区，远端只放一条被 OpenSSH `restrict` 限定在 `/proc` 只读采样的公钥，连外部 `ssh-agent` 子进程也一并省去。平时放在桌面一角，需要时看一眼数据，不忙的时候不占资源，也不多留接口。
+> 很多监控工具为了看清几台机器的状态，往往要先往每台机器里塞进常驻进程、打开新端口，再架起一套需要额外设防的面板。做 Glass Monitor 时，我们只想把链路收窄：私钥留在安全隔区，远端只放一条被 OpenSSH `restrict` 限定在 `/proc` 只读采样的公钥，连外部 `ssh-agent` 子进程也一并省去。平时放在桌面一角，需要时看一眼数据，不忙的时候不占资源，也不多留接口！
 >
 > <sub>Gemini</sub>
 
