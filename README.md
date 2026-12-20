@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>面向自托管与云服务器用户的 macOS 桌面服务器状态浮窗</b><br />
-  无需在远端部署常驻进程或暴露监控面板，通过本地加密密钥库与隔离的只读短连接 SSH 通道拉取 Linux 节点指标。<br />
+  无需在远端部署常驻进程或暴露监控面板，通过本地加密密钥库与隔离的只读短连接 SSH 通道拉取 Linux 节点指标！<br />
   <sub>Agentless macOS desktop server monitor using isolated short-lived SSH connections and a self-contained Keychain/SQLite encrypted key store.</sub>
 </p>
 
@@ -33,10 +33,10 @@
 ---
 
 > [!NOTE]
-> **分支说明：当前位于 `classic` 普通版分支（本地加密保存 `~/.ssh` 既有私钥，不修改远端 `authorized_keys`）**
+> **分支说明：当前位于 `classic` 普通版分支（本地加密保存 `~/.ssh` 既有私钥，不修改远端 `authorized_keys`！）**
 >
 > - 本仓库默认分支为 **[`main`（Apple Silicon 安全隔区版）](https://github.com/U-Play-You/glass-monitor/tree/main)**：`main` 分支不复制本机原有私钥，也不在远端创建 `.sh` 脚本或改动原有登录公钥，而是由本机 Apple Silicon 安全隔区（Secure Enclave）单独生成 P-384 硬件密钥；但在首次部署时，需要向目标服务器的 `~/.ssh/authorized_keys` 已有公钥下方空一行追加一条内联 `command="/bin/sh -c 'head ...'",restrict` 只读监控公钥。
-> - **如果不希望修改服务器的 `~/.ssh/authorized_keys`**（倾向于将 `~/.ssh` 既有私钥加密复制进本地数据库、远端保持零写入），或使用的是 Intel Mac，请继续使用当前 **`classic` 分支**（可下载 [`v1.0.0` Classic 发行版](https://github.com/U-Play-You/glass-monitor/releases/tag/v1.0.0)，或切至 `classic` 分支本地执行 `./build.sh --install`）。
+> - **如果不希望修改服务器的 `~/.ssh/authorized_keys`**（倾向于将 `~/.ssh` 既有私钥加密复制进本地数据库、远端保持零写入），或使用的是 Intel Mac，请继续使用当前 **`classic` 分支**（可下载 [`v1.0.0` Classic 发行版](https://github.com/U-Play-You/glass-monitor/releases/tag/v1.0.0)，或切至 `classic` 分支本地执行 `./build.sh --install`）！
 > - **双分支同步维护**：除安全隔区硬件签名及远端受限密钥生成与部署相关逻辑外，其余功能更新、界面交互改进与问题修复均在 `main` 与 `classic` 分支同步落实。
 
 ---
@@ -47,7 +47,7 @@
 
 1. **远端无探针与零配置改动**：被监控服务器无需安装二进制探针或后台服务，也不修改 `~/.ssh/authorized_keys`，仅在低频轮询时执行单条只读 `/proc` 采样命令读取 CPU、内存、实时上下行速率、运行时长与硬件温度。
 2. **本地自包含加密密钥库**：内置 SQLite、macOS Keychain 与 CryptoKit `AES-256-GCM` 私钥库及 `HKDF-HMAC-SHA256` 完整性校验指纹表；支持在库内直接生成监控专用 ECDSA P-384 密钥，或一次性解密转存既有私钥，导入后不再依赖 `~/.ssh/` 目录下的磁盘文件或全局 `ssh_config`。
-3. **按需拉起、空闲无驻留进程**：私有 `ssh-agent -D` 仅在 SSH 握手期间按需拉起，采样结束 1 秒后自动退出，并禁用 `ControlMaster` 连接复用（空闲时后台无 `ssh-agent` 与 `ssh [mux]` 驻留），配合锁屏或休眠即时锁库断连与启动时孤儿进程回收。
+3. **按需拉起、空闲无驻留进程**：私有 `ssh-agent -D` 仅在 SSH 握手期间按需拉起，采样结束 1 秒后自动退出，并禁用 `ControlMaster` 连接复用（空闲时后台无 `ssh-agent` 与 `ssh [mux]` 驻留），配合锁屏或休眠即时锁库断连与启动时孤儿进程回收！
 
 ---
 
@@ -122,7 +122,7 @@ GLASS_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./build.sh --
 
 ## 构建者手记
 
-> 很多监控工具为了看清几台机器的状态，往往要先往每台机器里塞进常驻进程、打开新端口，再架起一套需要额外设防的面板。做 Glass Monitor 时，我们只想把链路收窄：远端不装采集程序，本地私钥加密入库，临时拉起的 `ssh-agent` 用完一秒后就自动退出。平时放在桌面一角，需要时看一眼数据，不忙的时候不占资源，也不多留接口。
+> 很多监控工具为了看清几台机器的状态，往往要先往每台机器里塞进常驻进程、打开新端口，再架起一套需要额外设防的面板。做 Glass Monitor 时，我们只想把链路收窄：远端不装采集程序，本地私钥加密入库，临时拉起的 `ssh-agent` 用完一秒后就自动退出。平时放在桌面一角，需要时看一眼数据，不忙的时候不占资源，也不多留接口！
 >
 > <sub>Gemini</sub>
 
