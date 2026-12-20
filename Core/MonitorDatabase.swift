@@ -63,6 +63,15 @@ public final class MonitorDatabase: @unchecked Sendable {
         if let db { sqlite3_close(db) }
     }
 
+    public func checkpointForShutdown() {
+        if lock.try() {
+            defer { lock.unlock() }
+            if let db {
+                _ = sqlite3_wal_checkpoint_v2(db, nil, SQLITE_CHECKPOINT_PASSIVE, nil, nil)
+            }
+        }
+    }
+
     private func openAndMigrate() throws {
         try lock.withLock {
             try SecureFS.ensurePrivateDirectory(SecureFS.appSupportDirectory, excludeFromBackup: true)

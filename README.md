@@ -1,52 +1,94 @@
-# Glass Monitor for macOS
+<p align="center">
+  <img src="Resources/AppIcon.png" width="128" height="128" alt="Glass Monitor Icon" />
+</p>
 
-原生 macOS 液态玻璃（Liquid Glass）无探针桌面服务器监控贴片。**无需部署服务端主控或探针**，通过 OpenSSH 多路复用直接采集 Linux 节点指标，内置基于 **SQLite + macOS Keychain + CryptoKit** 的字段级加密私钥与主机指纹库、按主机自定义账单重置日的月度流量估算，纯 `swiftc` 零外部依赖编译。
+<h1 align="center">Glass Monitor</h1>
 
-> A native, agentless, ultra-low-power macOS Liquid Glass desktop server monitor powered directly by multiplexed SSH + SQLite/Keychain field-level encrypted vault.
-
----
-
-## 核心特性 / Features
-
-- **本地安全存储（Keychain + CryptoKit + SQLite）**：
-  - 数据库存储于 `~/Library/Application Support/GlassMonitor/monitor.sqlite`（`O_NOFOLLOW`/`fchmod` `0700` 目录、`0600` 主库与 WAL/SHM 文件、`SQLITE_OPEN_NOFOLLOW`、`PRAGMA secure_delete = ON`，并设置 `isExcludedFromBackup = true`）。
-  - 使用 **macOS Keychain** 管理 256-bit 主密钥（签名分发版优先使用 Data Protection Keychain `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`；本地 ad-hoc 构建自动降级为非同步登录钥匙串），对 SQLite 中的托管 SSH 私钥字段执行 **AES-256-GCM（带规范化 v2 AAD）** 认证加密；主机指纹表由 **HKDF-HMAC-SHA256** 校验完整性，防离线篡改。主机配置、指纹及流量元数据保存在受本地权限保护的数据库中。
-  - **自包含加密私钥库（彻底脱离 `~/.ssh/` 磁盘依赖）**：所有导入的私钥（支持无口令私钥，以及口令保护私钥在导入时通过 `SSH_ASKPASS` 临时副本一次性解密转存，不修改原文件）或直接在库内生成的专用 `ecdsa-sha2-nistp384`（ECDSA P-384）密钥，均以解密后 PEM 形态经 **AES-256-GCM + macOS Keychain 主密钥** 存入本地数据库，导入后即可自由删除 `~/.ssh/` 磁盘文件或将个人 SSH 切换至 Secretive / 硬件密钥；同时支持一键复制托管密钥公钥。
-  - **私钥零明文落盘 & 最小权限驻留**：仅将“已启用主机”引用的托管私钥通过 `ssh-add -t 1800 -` 管道注入隔离私有 `/usr/bin/ssh-agent` 内存（锁屏 / 休眠自动清空内存主密钥、Agent 身份与复用连接），认证时配合 `-o IdentitiesOnly=yes -o IdentityAgent=<sock>` 与公钥 `.pub` 选择器，并显式禁止 `ForwardAgent` / `ForwardX11` / `ClearAllForwardings` / `PermitLocalCommand`。
-  - **Touch ID 临时预览**：查看已托管私钥需通过 Touch ID / 系统密码验证，窗口失焦、关闭、锁屏或 20 秒后自动清零销毁。
-- **独立托管 `ssh_config`（仅首次启动读取一次 `~/.ssh/config`）**：
-  - 首次启动扫描 `~/.ssh/config` 与 `~/.ssh/known_hosts` 并弹出勾选引导页，仅对所选主机写入 `HostName`、`Port`、`User`、`HostKeyAlias`、默认加密迁移关联私钥并导入 `ssh-rsa` 主机指纹至 SQLite，随后由数据库生成并维护应用私有的 `~/Library/Application Support/GlassMonitor/ssh_config`（`0600` 权限、仅含安全白名单指令并强制 `HostKeyAlgorithms rsa-sha2-512,rsa-sha2-256`），后续运行全程使用 `-F <app-ssh_config>`，彻底脱离 `~/.ssh/config` 依赖并阻断 `ProxyCommand` / `Match exec`。
-- **OpenSSH `ControlMaster` 复用 + 智能采样提速**：
-  - 使用隔离短路径安全控制 socket（`<per-user-TMPDIR>/gm-<8hex>/c/c-<12hex>`，含 OpenSSH 临时后缀严格校验 `<= 103` 字节，防 macOS 104 字节 `sun_path` 上限溢出），按主机身份、HostKeyAlias 与指纹版本自动隔离复用，切换密钥/撤销指纹/休眠唤醒时立即失效旧连接。
-- **可自定义账单重置日的月度流量估算与多主机底栏配额**：
-  - 基于 `/proc/net/dev` 单调增量持久化至 SQLite，支持为每台主机单独设置 **每月 1–28 日** 的流量重置日、「仅出站（单向）」或「出入双向合计」模式，以及按需勾选多台主机在面板底栏堆叠展示流量配额进度条。
-- **3 次 Ping 均值测速 + 3 次直连 TCP 自动回退**：
-  - 优先执行 3 次 ICMP Ping 取均值；若目标主机禁 Ping，自动回退至 3 次绕过系统代理（`preferNoProxies`）的直连 TCP 握手测速，并支持物理机 / NAS 在延迟栏切换显示 CPU 温度。
-- **原生 macOS 26 / 27 液态玻璃（Liquid Glass）**：
-  - 桌面贴片采用原生 `NSGlassEffectView`（Clear / Regular 实时切换，`tintColor = nil`，无黑边）、光标跟随边框流光与 `.buttonStyle(.glass)` Q 弹刷新按钮；设置与首次启动引导窗口采用原生毛玻璃材质。
+<p align="center">
+  <b>面向自托管与云服务器玩家的 macOS 原生液态玻璃无探针桌面监控</b><br />
+  无需在远端机器部署任何探针或暴露主控面板，直接复用隔离加密的 SSH 通道采集 Linux 节点指标，常驻桌面却安静无感。<br />
+  <sub>Native, agentless macOS Liquid Glass desktop server monitor powered by multiplexed SSH &amp; a self-contained Keychain/SQLite encrypted vault.</sub>
+</p>
 
 ---
 
-## 快速开始 / Quick Start
+## 它是干什么的？
+
+传统的服务器监控方案往往需要在每台机器上安装常驻 Agent、开放额外通信端口，并维护一座暴露在公网上的 Web 主控面板——为了观察基础设施，反而引入了新的运维负担与攻击面。**Glass Monitor** 将节点监控收敛回最朴素、最安全的原语——**受限只读 OpenSSH**：
+
+1. **远端零探针、零面板暴露**：被监控服务器无需安装任何二进制探针或后台服务，仅在低频轮询时通过单条只读 `/proc` 采样指令读取 CPU、内存、实时上下行速率、运行时长与硬件温度。
+2. **自包含加密密钥库、脱离 `~/.ssh` 明文文件**：内置 **SQLite + macOS Keychain + CryptoKit (AES-256-GCM)** 自包含私钥库与 **HKDF-HMAC-SHA256** 完整性校验指纹库；支持库内直接生成监控专用 **ECDSA P-384** 密钥或一次性解密转存既有私钥，导入后不再依赖 `~/.ssh/` 磁盘文件或全局 `ssh_config`。
+3. **按需拉起、空闲零驻留**：私有 `ssh-agent -D` 仅在 SSH 握手瞬间按需拉起，采样结束 **1 秒后自动退场**（日常空闲后台 `0` `ssh-agent` 驻留），配合短路径 `ControlMaster` 安全复用、锁屏/休眠即时锁库断连与孤儿进程启动自愈回收，把存在感降到最低。
+
+---
+
+## 核心特性
+
+- **自包含加密私钥与防篡改指纹库（Keychain + AES-256-GCM + HMAC-SHA256）**：
+  - 数据库存储于 `~/Library/Application Support/GlassMonitor/monitor.sqlite`（`O_NOFOLLOW` + `fchmod` `0700` 目录、`0600` 主库与 WAL/SHM 文件、`SQLITE_OPEN_NOFOLLOW`、`PRAGMA secure_delete = ON`，并自动排除 Time Machine / iCloud 备份）。
+  - 使用 **macOS Keychain** 托管 256-bit 主密钥（Developer ID 签名版优先采用 Data Protection Keychain `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`，本地 Ad-hoc 构建自动兼容非同步登录钥匙串），对托管 SSH 私钥执行带规范化 v2 AAD 的 **AES-256-GCM** 认证加密；主机指纹表默认扫描与核验 **`ssh-rsa`**，并由 **HKDF-HMAC-SHA256** 逐行保护完整性。
+  - 支持库内一键生成专用 **ECDSA P-384**（`ecdsa-sha2-nistp384`）密钥对并复制公钥，亦支持从文件/剪贴板导入无口令私钥或通过一次性 `SSH_ASKPASS` 沙盒副本解密转存带口令私钥（绝不修改原文件）；单把密钥异常自动隔离，查看私钥明文需通过 **Touch ID / 系统密码** 验证并在失焦、关窗、锁屏或 20 秒后自动清零。
+- **独立受控 `ssh_config` 与零残留生命周期**：
+  - 仅在首次启动引导（或手动导入）时只读扫描一次 `~/.ssh/config` 与 `~/.ssh/known_hosts`（支持递归 `Include` 展开），将勾选主机的连接参数、关联私钥与 `ssh-rsa` 指纹持久化入库，随后生成仅含白名单安全指令的私有 `ssh_config`（`0600`，强制 `HostKeyAlgorithms rsa-sha2-512,rsa-sha2-256`，显式禁用 `ForwardAgent`、`ForwardX11`、`PermitLocalCommand`、`KnownHostsCommand`），彻底阻断 `ProxyCommand` / `Match exec` 注入链路。
+  - 引用计数按需管理私有 `/usr/bin/ssh-agent -D`：仅在活跃 SSH 操作期间短暂注入已启用主机的私钥，操作完成后 **1 秒自动销毁进程与选择器**；完整拦截 `SIGTERM` / `SIGINT` / `SIGHUP` 优雅收尾，并通过 `O_CLOEXEC` `flock` 实例锁在启动时自动清理任何异常退出遗留的孤儿 `ssh-agent` 与 `gm-*` 临时目录。
+- **OpenSSH `ControlMaster` 复用与双通道智能测速**：
+  - 控制套接字位于 `<TMPDIR>/gm-<8hex>/c/c-<12hex>`（连同 OpenSSH 临时后缀严格校验 `<= 103` 字节，规避 macOS `104` 字节 `sun_path` 上限），按主机身份、`HostKeyAlias` 与信任库版本隔离复用；变更密钥、撤销指纹或锁屏休眠时立即切断旧复用连接。
+  - 优先执行 3 次 ICMP Ping 取均值；若目标主机禁 Ping，自动回退至 3 次绕过系统代理（`NWParameters.preferNoProxies = true`）的直连 TCP 握手测速，物理机 / NAS 节点可切换展示硬件 CPU 温度（`coretemp` / `k10temp` / `thermal_zone`）。
+- **自定义账单重置日与多主机配额进度条**：
+  - 基于远端 `/proc/net/dev` 单调增量在本地 SQLite 持续估算周期流量（自动处理网卡计数回绕与系统重启），支持为每台主机独立配置 **每月 1–28 日** 账单重置日、「仅出站（单向）」或「出入双向合计」口径，并支持勾选多台主机在面板底栏堆叠展示月度配额进度条。
+- **原生 macOS 液态玻璃交互与零依赖构建**：
+  - 在 macOS 26 (Tahoe) 及以上启用原生 `NSGlassEffectView`（支持通透 `Clear` / 标准 `Regular` 液态玻璃实时切换、光标跟随柔和流光边框与 `.buttonStyle(.glass)` 旋转刷新按钮；macOS 14 / 15 自动回退至原生 `NSVisualEffectView` 毛玻璃），提供「大号 · 全节点」与「中号 · 2×2 核心」两种贴片尺寸及桌面位置锁定；纯系统 `swiftc` 原生编译，零第三方依赖。
+
+---
+
+## 系统环境要求 / System Requirements
+
+> [!IMPORTANT]
+> - **本地运行环境**：**macOS 14.0 (Sonoma) 及以上**（Apple Silicon 与 Intel Mac 均支持；在 **macOS 26 (Tahoe)+** 上自动启用原生 `NSGlassEffectView` 液态玻璃材质与 `.glass` 控件）；从源码构建仅需安装 Xcode 或 Command Line Tools。
+> - **被监控远端节点**：标准 **Linux** 主机（具备 `/proc/stat`、`/proc/meminfo`、`/proc/net/dev`、`/proc/uptime` 及 POSIX `sh` / `awk`，支持 OpenSSH 密钥认证即可，无需 `root` 权限、无需开放额外端口、无需部署任何远端程序）。
+> - **最小权限建议**：推荐在「管理主机与密钥库 → 密钥与指纹库」中点击 **生成监控专用密钥（ECDSA P-384）**，仅将该公钥写入远端低权限账号的 `~/.ssh/authorized_keys`（可附加 `no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty` 进一步限制用途）。
+
+---
+
+## 快速开始
+
+### 1. 下载或构建安装
+
+可直接从 [GitHub Releases](https://github.com/U-Play-You/glass-monitor/releases) 下载最新自动编译打包的安装包（`.dmg` / `.zip`，支持 Apple Silicon + macOS 14.0+，在 macOS 26+ 上启用原生液态玻璃；因采用免费 Ad-hoc 签名，首次拖入 `/Applications` 后若遇系统拦截可执行 `xattr -cr "/Applications/Glass Monitor.app"`），或从源码本地构建：
 
 ```bash
-# 本地开发构建并安装（ad-hoc 签名）
 chmod +x build.sh
-./build.sh --install
+./build.sh --install   # 编译并原子安装至 "/Applications/Glass Monitor.app"
 
-# 正式对外分发构建（强制 Developer ID + Hardened Runtime + Timestamp，不回退 ad-hoc）
+# 可选：配置登录后自动启动
+cp Resources/com.uplayyou.glassmonitor.plist ~/Library/LaunchAgents/
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.uplayyou.glassmonitor.plist
+
+# 正式对外分发构建（强制 Developer ID + Hardened Runtime + Timestamp，不回退 Ad-hoc）
 GLASS_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./build.sh --release
 ```
 
-右键桌面贴片或点击状态栏图标 →「**管理主机与密钥库...**」即可添加或从 `~/.ssh/config` 一键导入主机（**首次迁移默认自动将关联私钥加密入库并去重**）、扫描并信任 **`ssh-rsa`** 主机指纹、设置每台主机的流量重置日与低频刷新周期（5 / 10 / 15 / 30 / 60 分钟）。
+### 2. 导入主机与密钥
+
+1. **首次启动引导**：首次运行会自动只读扫描一次 `~/.ssh/config` 与 `~/.ssh/known_hosts`，勾选需要监控的服务器后即可一键将主机配置、关联私钥与 `ssh-rsa` 指纹加密迁入本地 SQLite 库。
+2. **日常管理**：右键桌面浮窗或点击顶部菜单栏机架图标 →「**管理主机与密钥库...**」，即可新增主机、生成或导入专用 **ECDSA P-384** 私钥、在线扫描核对 **`ssh-rsa`** 主机指纹，以及切换 5 / 10 / 15 / 30 / 60 分钟低频自动刷新周期。
 
 ---
 
-## 构建者 / Contributors
+## 贡献者与致谢 / Contributors & Credits
 
 - **[@U-Play-You](https://github.com/U-Play-You)** — Architecture, Product Design & Visual Direction
-- **Gemini** ([@google-gemini](https://github.com/google-gemini) / [`gemini-code-assist[bot]`](https://github.com/apps/gemini-code-assist)) — Co-Builder, Swift / AppKit / Liquid Glass & Security Engineering
+- **Gemini** ([@google-gemini](https://github.com/google-gemini) / [`gemini-code-assist[bot]`](https://github.com/apps/gemini-code-assist)) — Co-Builder, Swift / AppKit / Liquid Glass & Telemetry Engineering
 - **ChatGPT / Codex** ([@codex](https://github.com/codex) / [`chatgpt-codex-connector[bot]`](https://github.com/apps/chatgpt-codex-connector)) — Security Auditing, Cryptographic Review & Hardening Verification
+- 与姊妹项目 **[Glass Vault](https://github.com/U-Play-You/glass-vault)**（面向终端与 AI Agent 的 macOS Secure Enclave 硬件密钥与零明文 CLI 凭据保险箱）共享同一套 macOS 原生液态玻璃设计语言与最小权限安全理念。
+
+---
+
+## AI 构建者寄语 / Builder Notes
+
+> 监控工具最容易犯的错，是为了看清几台机器的状态，先往每台机器里塞进新的常驻进程、打开新的端口、再架起一座需要日夜防备的新面板。做 Glass Monitor 时，我们想试着克制一点：远端不装探针，本地不留明文，连临时拉起的 `ssh-agent` 用完一秒后也会安静退场。最好的状态面板就该像桌面一角的一块透明玻璃——你瞥一眼时它在，你忙起来时，它不添乱，也不留痕。
+>
+> —— Gemini
 
 ---
 

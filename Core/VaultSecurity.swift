@@ -309,9 +309,17 @@ public final class VaultCrypto: @unchecked Sendable {
     }
 }
 
+@_silgen_name("proc_pidpath")
+private func gm_proc_pidpath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer?, _ buffersize: UInt32) -> Int32
+
 /// FD-anchored (`O_NOFOLLOW` + `fstat` + `fchmod`) secure filesystem helpers with short per-instance
-/// runtime socket directories guaranteed to fit well inside macOS's 104-byte `sockaddr_un.sun_path` limit.
+/// runtime socket directories guaranteed to fit well inside macOS's 104-byte `sockaddr_un.sun_path` limit,
+/// paired with `flock`-backed instance liveness tracking and automatic orphan `ssh-agent` / `gm-*` reaping.
 public enum SecureFS {
+    private static let lock = NSLock()
+    private static var instanceLockFD: Int32 = -1
+    private static var appSingletonLockFD: Int32 = -1
+
     /// Per-instance random short directory (`<per-user-TMPDIR>/gm-<8hex>`, capped at 68 UTF-8 bytes)
     /// so ControlMaster path `<dir>/c/c-<12hex>` + 17-byte OpenSSH temp suffix <= 102 bytes (within macOS 104-byte `sun_path`).
     public static let instanceRuntimeDirectory: URL = {
@@ -338,6 +346,216 @@ public enum SecureFS {
 
     public static var agentRuntimeDirectory: URL {
         instanceRuntimeDirectory.appendingPathComponent("a", isDirectory: true)
+    }
+
+    /// Acquire a non-inheritable (`O_CLOEXEC`) exclusive `flock` on `~/Library/Application Support/GlassMonitor/app-instance.lock`
+    /// to prevent duplicate GUI instances from launching simultaneously.
+    @discardableResult
+    public static func acquireSingleAppInstanceLock() -> Bool {
+        lock.withLock {
+            if appSingletonLockFD >= 0 { return true }
+            try? ensurePrivateDirectory(appSupportDirectory, excludeFromBackup: true)
+            let lockURL = appSupportDirectory.appendingPathComponent("app-instance.lock")
+            let fd = open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { return true }
+            _ = fchmod(fd, 0o600)
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                let pidLine = "\(getpid())\n"
+                _ = ftruncate(fd, 0)
+                _ = lseek(fd, 0, SEEK_SET)
+                _ = pidLine.withCString { Darwin.write(fd, $0, strlen($0)) }
+                appSingletonLockFD = fd
+                return true
+            }
+            close(fd)
+            return false
+        }
+    }
+
+    /// Acquire a non-inheritable (`O_CLOEXEC`) exclusive `flock` inside `instanceRuntimeDirectory`
+    /// so future launches can unambiguously detect crashed / `SIGKILL`'d runtime directories without PID-reuse hazards.
+    public static func acquireInstanceRuntimeLock() {
+        lock.withLock {
+            if instanceLockFD >= 0 { return }
+            guard (try? ensurePrivateDirectory(instanceRuntimeDirectory, excludeFromBackup: true)) != nil else {
+                return
+            }
+            let lockURL = instanceRuntimeDirectory.appendingPathComponent("instance.lock")
+            let fd = open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { return }
+            _ = fchmod(fd, 0o600)
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                let pidLine = "\(getpid())\n"
+                _ = ftruncate(fd, 0)
+                _ = lseek(fd, 0, SEEK_SET)
+                _ = pidLine.withCString { Darwin.write(fd, $0, strlen($0)) }
+                instanceLockFD = fd
+            } else {
+                close(fd)
+            }
+        }
+    }
+
+    /// Self-healing startup reaper:
+    /// 1) Terminates any orphaned `/usr/bin/ssh-agent -D -a .../gm-<8hex>/...` processes left behind by prior `SIGTERM`/`SIGKILL`/crashes.
+    /// 2) Gracefully exits any stale `ControlMaster` sockets and removes dead `gm-<8hex>` runtime directories.
+    /// Never touches system `ssh-agent -l`, external agents (e.g. Glass Vault), or any live `gm-*` instance holding `instance.lock`.
+    public static func reapStaleRuntimeArtifacts() {
+        let myUID = getuid()
+        let myPID = getpid()
+        let currentDirPath = instanceRuntimeDirectory.standardizedFileURL.path
+
+        var candidateRoots: [(base: URL, prefix: String)] = [
+            (URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true), "gm-"),
+            (URL(fileURLWithPath: "/tmp", isDirectory: true), "gm-\(myUID)-"),
+        ]
+        if candidateRoots[0].base.standardizedFileURL.path == candidateRoots[1].base.standardizedFileURL.path {
+            candidateRoots.removeLast()
+        }
+
+        // 1) Inspect running ssh-agent processes via /bin/ps (works even for CS_PLATFORM_BINARY /usr/bin/ssh-agent)
+        var liveAgentDirs: Set<String> = [currentDirPath]
+        let psOut = BoundedProcessRunner.runSync(
+            executable: "/bin/ps",
+            arguments: ["-axo", "pid=,ppid=,uid=,command="],
+            env: ["PATH": "/usr/bin:/bin"],
+            timeoutSeconds: 2.5,
+            maxStdoutBytes: 524_288,
+            maxStderrBytes: 16_384
+        )
+        if psOut.exitCode == 0 {
+            for rawLine in psOut.stdout.components(separatedBy: .newlines) {
+                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, trimmed.contains("/usr/bin/ssh-agent") else { continue }
+                let cols = trimmed.split(maxSplits: 3, omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" })
+                guard cols.count == 4,
+                      let pid = pid_t(cols[0]), pid > 1, pid != myPID,
+                      let ppid = pid_t(cols[1]),
+                      let uid = uid_t(cols[2]), uid == myUID else { continue }
+                let cmd = String(cols[3])
+                guard let gmDir = extractManagedRuntimeDir(fromAgentCommand: cmd, roots: candidateRoots) else {
+                    continue
+                }
+                if gmDir == currentDirPath {
+                    continue
+                }
+                let parentAlive = (ppid > 1) && (Darwin.kill(ppid, 0) == 0 || errno == EPERM)
+                let dirLockedByLiveOwner = isRuntimeDirectoryLockedByLiveOwner(URL(fileURLWithPath: gmDir))
+                if !parentAlive && !dirLockedByLiveOwner {
+                    terminateVerifiedSSHAgent(pid: pid)
+                } else {
+                    liveAgentDirs.insert(gmDir)
+                }
+            }
+        }
+
+        // 2) Sweep stale `gm-<8hex>` runtime directories in NSTemporaryDirectory() and /tmp
+        let fm = FileManager.default
+        for root in candidateRoots {
+            guard let entries = try? fm.contentsOfDirectory(at: root.base, includingPropertiesForKeys: nil) else {
+                continue
+            }
+            for entry in entries where isManagedRuntimeDirName(entry.lastPathComponent, prefix: root.prefix) {
+                let stdPath = entry.standardizedFileURL.path
+                if stdPath == currentDirPath || liveAgentDirs.contains(stdPath) {
+                    continue
+                }
+                var st = stat()
+                guard lstat(entry.path, &st) == 0,
+                      (st.st_mode & S_IFMT) == S_IFDIR,
+                      st.st_uid == myUID else {
+                    continue
+                }
+                if isRuntimeDirectoryLockedByLiveOwner(entry) {
+                    continue
+                }
+
+                let pidFile = entry.appendingPathComponent("a/agent.pid")
+                if let pidText = try? String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                   let pid = pid_t(pidText), pid > 1, pid != myPID {
+                    terminateVerifiedSSHAgent(pid: pid)
+                }
+
+                let ctlDir = entry.appendingPathComponent("c", isDirectory: true)
+                if let socks = try? fm.contentsOfDirectory(at: ctlDir, includingPropertiesForKeys: nil) {
+                    for sock in socks where verifyPrivateSocket(sock.path) {
+                        _ = BoundedProcessRunner.runSync(
+                            executable: "/usr/bin/ssh",
+                            arguments: ["-F", "/dev/null", "-S", sock.path, "-O", "exit", "--", "placeholder"],
+                            env: ["PATH": "/usr/bin:/bin"],
+                            timeoutSeconds: 1.5,
+                            maxStdoutBytes: 4096,
+                            maxStderrBytes: 4096
+                        )
+                        try? fm.removeItem(at: sock)
+                    }
+                }
+
+                try? fm.removeItem(at: entry)
+            }
+        }
+    }
+
+    private static func isManagedRuntimeDirName(_ name: String, prefix: String) -> Bool {
+        guard name.hasPrefix(prefix) else { return false }
+        let suffix = name.dropFirst(prefix.count)
+        return suffix.count == 8 && suffix.allSatisfy { $0.isASCII && $0.isHexDigit }
+    }
+
+    private static func extractManagedRuntimeDir(
+        fromAgentCommand cmd: String,
+        roots: [(base: URL, prefix: String)]
+    ) -> String? {
+        let tokens = cmd.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        guard let first = tokens.first, first == "/usr/bin/ssh-agent",
+              tokens.contains("-D"),
+              let aIdx = tokens.firstIndex(of: "-a"),
+              aIdx + 1 < tokens.count else {
+            return nil
+        }
+        let sockPath = URL(fileURLWithPath: tokens[aIdx + 1]).standardizedFileURL.path
+        for root in roots {
+            let rootBase = root.base.standardizedFileURL.path
+            guard sockPath.hasPrefix(rootBase + "/") else { continue }
+            let rest = sockPath.dropFirst(rootBase.count + 1)
+            if let slash = rest.firstIndex(of: "/") {
+                let dirName = String(rest[..<slash])
+                if isManagedRuntimeDirName(dirName, prefix: root.prefix) {
+                    return root.base.appendingPathComponent(dirName, isDirectory: true).standardizedFileURL.path
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func isRuntimeDirectoryLockedByLiveOwner(_ dirURL: URL) -> Bool {
+        let lockPath = dirURL.appendingPathComponent("instance.lock").path
+        let fd = open(lockPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            _ = flock(fd, LOCK_UN)
+            return false
+        }
+        return errno == EWOULDBLOCK || errno == EAGAIN
+    }
+
+    private static func terminateVerifiedSSHAgent(pid: pid_t) {
+        guard pid > 1 else { return }
+        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let pathLen = gm_proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+        if pathLen > 0 {
+            let execPath = String(cString: pathBuf)
+            guard execPath == "/usr/bin/ssh-agent" else { return }
+        }
+        guard Darwin.kill(pid, SIGTERM) == 0 else { return }
+        let deadline = Date().addingTimeInterval(0.25)
+        while Darwin.kill(pid, 0) == 0 && Date() < deadline {
+            usleep(15_000)
+        }
+        if Darwin.kill(pid, 0) == 0 {
+            _ = Darwin.kill(pid, SIGKILL)
+        }
     }
 
     /// Ensure directory exists, is NOT a symlink, is owned by current UID, has mode `0700` via `fchmod`,
@@ -486,6 +704,18 @@ public enum SecureFS {
 
     public static func cleanupInstanceRuntimeDirectory() {
         try? FileManager.default.removeItem(at: instanceRuntimeDirectory)
+        lock.withLock {
+            if instanceLockFD >= 0 {
+                _ = flock(instanceLockFD, LOCK_UN)
+                close(instanceLockFD)
+                instanceLockFD = -1
+            }
+            if appSingletonLockFD >= 0 {
+                _ = flock(appSingletonLockFD, LOCK_UN)
+                close(appSingletonLockFD)
+                appSingletonLockFD = -1
+            }
+        }
     }
 }
 

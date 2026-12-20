@@ -2,40 +2,53 @@
 set -euo pipefail
 
 # Usage:
-#   ./build.sh                 -> Local development build (ad-hoc signing allowed)
-#   ./build.sh --install       -> Local development build + install to /Applications
+#   ./build.sh                 -> Local development build ("build/Glass Monitor.app")
+#   ./build.sh --install       -> Local development build + install to "/Applications/Glass Monitor.app"
 #   GLASS_SIGN_IDENTITY="Developer ID Application: ..." ./build.sh --release
 #                              -> Distribution build (strict Developer ID + Hardened Runtime + Timestamp, no ad-hoc fallback)
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BUILD_DIR="$ROOT_DIR/build"
 APP_NAME="GlassMonitor"
+APP_BUNDLE_NAME="Glass Monitor"
 BUNDLE_ID="com.uplayyou.glassmonitor"
-APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
+APP_BUNDLE="$BUILD_DIR/${APP_BUNDLE_NAME}.app"
 SDKROOT="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
 ARCH="$(/usr/bin/uname -m)"
 TARGET="${ARCH}-apple-macos14.0"
 
 RELEASE_MODE=0
 DO_INSTALL=0
+INSTALL_ONLY=0
 for arg in "$@"; do
   case "$arg" in
     --release) RELEASE_MODE=1 ;;
     --install) DO_INSTALL=1 ;;
+    --install-only) DO_INSTALL=1; INSTALL_ONLY=1 ;;
     *) echo "Unknown option: $arg" >&2; exit 2 ;;
   esac
 done
 
+if [[ "$INSTALL_ONLY" -eq 0 ]]; then
 echo "==> SDK: $SDKROOT"
 echo "==> Target: $TARGET"
 
-/bin/rm -rf "$APP_BUNDLE"
+/bin/rm -rf "$APP_BUNDLE" "$BUILD_DIR/${APP_NAME}.app"
 /bin/mkdir -p "$BUILD_DIR/ModuleCache" "$BUILD_DIR/tmp"
 export TMPDIR="$BUILD_DIR/tmp"
 /bin/mkdir -p "$APP_BUNDLE/Contents/MacOS"
 /bin/mkdir -p "$APP_BUNDLE/Contents/Resources"
 
 /bin/cp "$ROOT_DIR/Resources/App-Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+if [[ -n "${GLASS_BUNDLE_VERSION:-}" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${GLASS_BUNDLE_VERSION}" "$APP_BUNDLE/Contents/Info.plist"
+fi
+if [[ -n "${GLASS_BUILD_NUMBER:-}" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GLASS_BUILD_NUMBER}" "$APP_BUNDLE/Contents/Info.plist"
+fi
+if [[ -f "$ROOT_DIR/Resources/AppIcon.icns" ]]; then
+  /bin/cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
 
 SOURCES=(
   "$ROOT_DIR/Core/MonitorModels.swift"
@@ -99,18 +112,28 @@ fi
 
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 echo "==> Build succeeded: $APP_BUNDLE"
+fi
 
 if [[ "$DO_INSTALL" -eq 1 ]]; then
-  INSTALL_APP="/Applications/${APP_NAME}.app"
+  INSTALL_APP="/Applications/${APP_BUNDLE_NAME}.app"
+  LEGACY_APP="/Applications/${APP_NAME}.app"
   STAGING_APP="/Applications/.${APP_NAME}.staging.app"
+  LAUNCH_AGENT_PLIST="$HOME/Library/LaunchAgents/${BUNDLE_ID}.plist"
   echo "==> Installing atomically to $INSTALL_APP ..."
   /usr/bin/pkill -x "$APP_NAME" 2>/dev/null || true
-  /bin/sleep 0.4
+  for _ in {1..25}; do
+    /usr/bin/pgrep -x "$APP_NAME" >/dev/null 2>&1 || break
+    /bin/sleep 0.1
+  done
   /bin/rm -rf "$STAGING_APP"
   /bin/cp -R "$APP_BUNDLE" "$STAGING_APP"
   /usr/bin/codesign --verify --deep --strict "$STAGING_APP"
-  /bin/rm -rf "$INSTALL_APP"
+  /bin/rm -rf "$INSTALL_APP" "$LEGACY_APP"
   /bin/mv "$STAGING_APP" "$INSTALL_APP"
+  /usr/bin/touch "$INSTALL_APP"
+  if [[ -f "$LAUNCH_AGENT_PLIST" && -f "$ROOT_DIR/Resources/${BUNDLE_ID}.plist" ]]; then
+    /bin/cp "$ROOT_DIR/Resources/${BUNDLE_ID}.plist" "$LAUNCH_AGENT_PLIST"
+  fi
   /usr/bin/open "$INSTALL_APP"
   echo "==> Installed and launched: $INSTALL_APP"
 fi

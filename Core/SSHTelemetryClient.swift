@@ -71,11 +71,14 @@ public final class SSHTelemetryClient: @unchecked Sendable {
     ) async -> MonitorSnapshot {
         let activeServers = servers.filter(\.enabled)
         if activeServers.isEmpty {
-            // R-03: Always clear private ssh-agent & ControlMasters when all servers are disabled!
-            _ = try? PrivateSSHAgent.shared.syncActiveKeys(activeKeyIds: [])
+            // R-03: Always shut down private ssh-agent & ControlMasters when all servers are disabled!
+            PrivateSSHAgent.shared.shutdown()
             teardownAllControlMasters()
             return DemoSnapshotFactory.makeDemoSnapshot(refreshCount: refreshCount)
         }
+
+        let agentActivity = PrivateSSHAgent.shared.beginActivity()
+        defer { agentActivity.release() }
 
         let neededKeyIds = Set(activeServers.compactMap(\.managedKeyId).filter { !$0.isEmpty })
         let agentSyncOutcome: (globalError: String?, failedByKeyId: [String: String]) = {
@@ -147,14 +150,16 @@ public final class SSHTelemetryClient: @unchecked Sendable {
     /// Independent read-only connection test: never reuses ControlMaster, never records metrics,
     /// and cleans up any temporarily loaded key that isn't referenced by an enabled server (R-03).
     public func testConnection(server: ServerConfig, settings: AppSettings) async -> SSHProbeResult {
+        let agentActivity = PrivateSSHAgent.shared.beginActivity()
         defer {
+            agentActivity.release()
             let activeKeyIds = Set(
                 MonitorDatabase.shared.loadServers()
                     .filter(\.enabled)
                     .compactMap(\.managedKeyId)
                     .filter { !$0.isEmpty }
             )
-            _ = try? PrivateSSHAgent.shared.syncActiveKeys(activeKeyIds: activeKeyIds)
+            PrivateSSHAgent.shared.resyncIfBusy(activeKeyIds: activeKeyIds)
         }
 
         if let keyId = server.managedKeyId, !keyId.isEmpty {

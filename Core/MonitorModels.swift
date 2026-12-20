@@ -484,8 +484,9 @@ public enum MonitorFormatters {
     }
 
     public static func timeString(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        return formatter.string(from: date)
+        var ts = time_t(date.timeIntervalSince1970)
+        var tmVal = tm()
+        localtime_r(&ts, &tmVal)
+        return String(format: "%02d:%02d:%02d", tmVal.tm_hour, tmVal.tm_min, tmVal.tm_sec)
     }
 }

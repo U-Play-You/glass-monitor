@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 
 // MARK: - Preferences
@@ -199,7 +200,7 @@ final class GlassMonitorViewModel: ObservableObject {
         onVaultLocked?()
 
         lifecycleQueue.async {
-            PrivateSSHAgent.shared.clearAllIdentities()
+            PrivateSSHAgent.shared.shutdown()
             SSHTelemetryClient.shared.teardownAllControlMasters()
         }
     }
@@ -422,7 +423,7 @@ private struct DesktopCardRootView: View {
             Button(vm.isLocked ? "解锁拖动位置" : "锁定当前位置") { onToggleLock() }
             Button("重置到右上角") { onResetPosition() }
             Divider()
-            Button("退出节点监控") { NSApp.terminate(nil) }
+            Button("退出 Glass Monitor") { NSApp.terminate(nil) }
         }
     }
 
@@ -524,10 +525,7 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
 
     func applicationWillTerminate(_ notification: Notification) {
         settingsEditor?.clearSensitiveState()
-        VaultCrypto.shared.clearCachedKey()
-        SSHTelemetryClient.shared.teardownAllControlMasters()
-        PrivateSSHAgent.shared.shutdown()
-        SecureFS.cleanupInstanceRuntimeDirectory()
+        GlassMonitorLifecycle.performCleanupOnce()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -536,7 +534,7 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
         let mainMenu = NSMenu()
 
         let appMenuItem = NSMenuItem()
-        let appMenu = NSMenu()
+        let appMenu = NSMenu(title: "Glass Monitor")
         appMenu.addItem(withTitle: "退出 Glass Monitor", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
@@ -632,7 +630,9 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
             glass.cornerRadius = 28
             glass.style = (vm.glassStyle == .clear) ? .clear : .regular
             glass.tintColor = nil
+            #if compiler(>=6.4)
             if #available(macOS 27.0, *) { glass.effectIsInteractive = false }
+            #endif
             glass.contentView = hosting
             container.addSubview(glass)
             self.glassViewRef = glass
@@ -903,7 +903,7 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
             let img = NSImage(systemSymbolName: "server.rack", accessibilityDescription: "Glass Monitor")
             img?.isTemplate = true
             btn.image = img
-            btn.toolTip = "Glass Monitor（公开版）"
+            btn.toolTip = "Glass Monitor"
         }
         self.statusItem = item
         rebuildMenu()
@@ -956,7 +956,7 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
         menu.addItem(resetItem)
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "退出节点监控", action: #selector(menuQuit), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "退出 Glass Monitor", action: #selector(menuQuit), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
 
@@ -989,10 +989,47 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
     }
 }
 
+enum GlassMonitorLifecycle {
+    private static let lock = NSLock()
+    private static var didCleanup = false
+    private static var signalSources: [DispatchSourceSignal] = []
+
+    static func installSignalHandlers() {
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            Darwin.signal(sig, SIG_IGN)
+            let src = DispatchSource.makeSignalSource(signal: sig, queue: .global(qos: .userInitiated))
+            src.setEventHandler {
+                performCleanupOnce()
+                Darwin._exit(0)
+            }
+            src.resume()
+            lock.withLock {
+                signalSources.append(src)
+            }
+        }
+    }
+
+    static func performCleanupOnce() {
+        let shouldRun: Bool = lock.withLock {
+            if didCleanup { return false }
+            didCleanup = true
+            return true
+        }
+        guard shouldRun else { return }
+        VaultCrypto.shared.lockVault()
+        SSHTelemetryClient.shared.teardownAllControlMasters()
+        PrivateSSHAgent.shared.shutdown()
+        MonitorDatabase.shared.checkpointForShutdown()
+        SecureFS.cleanupInstanceRuntimeDirectory()
+    }
+}
+
 @main
 enum GlassMonitorMain {
     static func main() {
         if CommandLine.arguments.contains("--migrate-keys") {
+            SecureFS.acquireInstanceRuntimeLock()
+            GlassMonitorLifecycle.installSignalHandlers()
             let sem = DispatchSemaphore(value: 0)
             var exitCode: Int32 = 0
             Task.detached {
@@ -1013,7 +1050,17 @@ enum GlassMonitorMain {
                 sem.signal()
             }
             sem.wait()
+            GlassMonitorLifecycle.performCleanupOnce()
             exit(exitCode)
+        }
+
+        guard SecureFS.acquireSingleAppInstanceLock() else {
+            exit(0)
+        }
+        SecureFS.acquireInstanceRuntimeLock()
+        GlassMonitorLifecycle.installSignalHandlers()
+        DispatchQueue.global(qos: .utility).async {
+            SecureFS.reapStaleRuntimeArtifacts()
         }
 
         let app = NSApplication.shared
@@ -1022,5 +1069,6 @@ enum GlassMonitorMain {
         withExtendedLifetime(delegate) {
             app.run()
         }
+        GlassMonitorLifecycle.performCleanupOnce()
     }
 }

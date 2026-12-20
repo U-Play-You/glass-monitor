@@ -240,7 +240,7 @@ public struct GlassLargeMonitorView<RefreshControl: View>: View {
                     .frame(width: 6, height: 6)
             }
 
-            Text("节点监控")
+            Text("Glass Monitor")
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
@@ -439,7 +439,7 @@ public struct GlassMediumMonitorView<RefreshControl: View>: View {
                     .fill(snapshot.isDemo ? Color.blue : Color.green)
                     .frame(width: 6, height: 6)
 
-                Text("节点监控")
+                Text("Glass Monitor")
                     .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                     .foregroundStyle(.primary)
 

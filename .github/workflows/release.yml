@@ -1,0 +1,193 @@
+name: Build & Auto Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "可选：手动指定发布版本号（例如 v1.1.0）；留空则自动递增补丁版本号"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build & Publish Release (macOS arm64)
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository with full history & tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Verify Apple Silicon & Xcode 26+ SDK
+        run: |
+          set -euo pipefail
+          uname -m
+          SDK_VER="$(/usr/bin/xcrun --sdk macosx --show-sdk-version)"
+          SDK_MAJOR="${SDK_VER%%.*}"
+          if [[ "$SDK_MAJOR" -lt 26 ]]; then
+            LATEST_XCODE="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [[ -n "$LATEST_XCODE" ]]; then
+              sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+            fi
+          fi
+          echo "Xcode path: $(xcode-select -p)"
+          echo "macOS SDK: $(/usr/bin/xcrun --sdk macosx --show-sdk-version)"
+          /usr/bin/swiftc --version
+
+      - name: Compute next semantic version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+
+          # Skip duplicate release if this exact commit already has a published v* release on push
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            EXISTING_TAG="$(git tag --points-at "${GITHUB_SHA}" 'v[0-9]*.[0-9]*.[0-9]*' | head -n 1 || true)"
+            if [[ -n "${EXISTING_TAG}" ]] && gh release view "${EXISTING_TAG}" >/dev/null 2>&1; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "Commit ${GITHUB_SHA} already released as ${EXISTING_TAG}; skipping."
+              exit 0
+            fi
+          fi
+
+          BASE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/App-Info.plist)"
+          LATEST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            CLEAN="${INPUT_VERSION#v}"
+            if [[ ! "${CLEAN}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "ERROR: Invalid semantic version '${INPUT_VERSION}' (expected X.Y.Z or vX.Y.Z)" >&2
+              exit 1
+            fi
+            NEXT_VER="v${CLEAN}"
+          elif [[ -z "${LATEST_TAG}" ]]; then
+            NEXT_VER="v${BASE_VER}"
+          else
+            HIGHEST="$(printf '%s\n%s\n' "${BASE_VER}" "${LATEST_TAG#v}" | sort -V | tail -n 1)"
+            if [[ "${HIGHEST}" != "${LATEST_TAG#v}" ]]; then
+              NEXT_VER="v${BASE_VER}"
+            else
+              IFS='.' read -r MAJ MIN PAT <<< "${LATEST_TAG#v}"
+              NEXT_VER="v${MAJ}.${MIN}.$((PAT + 1))"
+            fi
+          fi
+
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "version=${NEXT_VER}" >> "$GITHUB_OUTPUT"
+          echo "short_version=${NEXT_VER#v}" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=${LATEST_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Computed release version: ${NEXT_VER} (previous tag: ${LATEST_TAG:-none})"
+
+      - name: Build Glass Monitor.app (Ad-hoc)
+        if: steps.meta.outputs.skip != 'true'
+        env:
+          GLASS_BUNDLE_VERSION: ${{ steps.meta.outputs.short_version }}
+          GLASS_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          chmod +x ./build.sh
+          ./build.sh
+
+      - name: Package DMG, ZIP & SHA-256 checksums
+        if: steps.meta.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          PREV_TAG: ${{ steps.meta.outputs.prev_tag }}
+        run: |
+          set -euo pipefail
+          rm -rf dist dmg_stage
+          mkdir -p dist dmg_stage
+
+          DMG_NAME="Glass-Monitor-${VERSION}-macos-arm64.dmg"
+          ZIP_NAME="Glass-Monitor-${VERSION}-macos-arm64.zip"
+
+          # ZIP via ditto to preserve macOS bundle attributes and code signature
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent "build/Glass Monitor.app" "dist/${ZIP_NAME}"
+
+          # DMG with /Applications drag-and-drop symlink
+          /usr/bin/ditto "build/Glass Monitor.app" "dmg_stage/Glass Monitor.app"
+          /bin/ln -s /Applications "dmg_stage/Applications"
+          /usr/bin/hdiutil create \
+            -volname "Glass Monitor ${VERSION}" \
+            -srcfolder dmg_stage \
+            -ov \
+            -format UDZO \
+            "dist/${DMG_NAME}"
+
+          (
+            cd dist
+            /usr/bin/shasum -a 256 "${DMG_NAME}" "${ZIP_NAME}" > SHA256SUMS.txt
+          )
+
+          if [[ -n "${PREV_TAG}" ]]; then
+            CHANGELOG="$(git log "${PREV_TAG}..HEAD" --pretty=format:'- %s (`%h`)')"
+          else
+            CHANGELOG="$(git log -n 10 --pretty=format:'- %s (`%h`)')"
+          fi
+
+          {
+            echo "## 变更摘要 / What's Changed"
+            echo ""
+            echo "${CHANGELOG}"
+            echo ""
+            echo "## 安装说明 / Installation (Apple Silicon · macOS 14.0+，推荐 macOS 26+)"
+            echo ""
+            echo "1. 下载 **\`${DMG_NAME}\`**（或 **\`${ZIP_NAME}\`**），将 **\`Glass Monitor.app\`** 拖入 \`/Applications\`。"
+            echo "2. 本构建采用免费 **Ad-hoc** 签名（未附加付费 Apple 公证），首次启动前可在终端执行一次以下命令移除下载隔离标记："
+            echo ""
+            echo "\`\`\`bash"
+            echo "xattr -cr \"/Applications/Glass Monitor.app\""
+            echo "\`\`\`"
+            echo ""
+            echo "## SHA-256 校验值 / Checksums"
+            echo ""
+            echo "\`\`\`text"
+            cat dist/SHA256SUMS.txt
+            echo "\`\`\`"
+          } > dist/RELEASE_NOTES.md
+
+      - name: Tag commit & publish GitHub Release
+        if: steps.meta.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f -a "${VERSION}" "${GITHUB_SHA}" -m "Glass Monitor ${VERSION}"
+          git push --force origin "refs/tags/${VERSION}"
+
+          if gh release view "${VERSION}" >/dev/null 2>&1; then
+            gh release edit "${VERSION}" \
+              --title "Glass Monitor ${VERSION}" \
+              --notes-file dist/RELEASE_NOTES.md \
+              --latest
+            gh release upload "${VERSION}" --clobber \
+              "dist/Glass-Monitor-${VERSION}-macos-arm64.dmg" \
+              "dist/Glass-Monitor-${VERSION}-macos-arm64.zip" \
+              "dist/SHA256SUMS.txt"
+          else
+            gh release create "${VERSION}" \
+              --target "${GITHUB_SHA}" \
+              --title "Glass Monitor ${VERSION}" \
+              --notes-file dist/RELEASE_NOTES.md \
+              --latest \
+              "dist/Glass-Monitor-${VERSION}-macos-arm64.dmg" \
+              "dist/Glass-Monitor-${VERSION}-macos-arm64.zip" \
+              "dist/SHA256SUMS.txt"
+          fi

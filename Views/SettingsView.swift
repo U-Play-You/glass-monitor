@@ -1585,10 +1585,11 @@ public struct OnboardingImportView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Image(systemName: "server.rack")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.blue)
+                HStack(spacing: 10) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 28, height: 28)
                     Text(vm.isFirstLaunch ? "欢迎使用 Glass Monitor · 选择要监控的服务器" : "从 ~/.ssh/config 选择要导入的服务器")
                         .font(.system(size: 15, weight: .semibold))
                 }

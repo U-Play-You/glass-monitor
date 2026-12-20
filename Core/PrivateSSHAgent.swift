@@ -257,11 +257,38 @@ public struct InspectedSSHKey: Sendable {
     public let storagePayload: Data
 }
 
-/// Serialized, isolated app-private `/usr/bin/ssh-agent` manager:
+/// Serialized, isolated, on-demand app-private `/usr/bin/ssh-agent` manager:
 /// - Refuses key decryption/loading when `VaultCrypto.shared.isVaultLocked == true` (R-03)
 /// - Explicitly distinguishes "agent has no identities" from actual `ssh-add` errors (R-06)
+/// - Reference-counted activity leases (`beginActivity()`) automatically shut down `ssh-agent -D`
+///   1s after SSH handshakes finish so zero background `ssh-agent` processes or decrypted RAM keys linger while idle
 /// - Rolls back (terminates agent) on any partial sync failure and verifies post-load fingerprints on single-key load
 public final class PrivateSSHAgent: @unchecked Sendable {
+    public final class ActivityToken: @unchecked Sendable {
+        private let onRelease: @Sendable () -> Void
+        private let lock = NSLock()
+        private var released = false
+
+        fileprivate init(onRelease: @escaping @Sendable () -> Void) {
+            self.onRelease = onRelease
+        }
+
+        public func release() {
+            let shouldInvoke: Bool = lock.withLock {
+                if released { return false }
+                released = true
+                return true
+            }
+            if shouldInvoke {
+                onRelease()
+            }
+        }
+
+        deinit {
+            release()
+        }
+    }
+
     public static let shared = PrivateSSHAgent()
     public static let appleKeychainMarker = "GM-APPLE-KEYCHAIN-PATH-V1:\n"
 
@@ -277,10 +304,55 @@ public final class PrivateSSHAgent: @unchecked Sendable {
     private var agentProcess: Process?
     private var socketPath: String?
     private var selectorURLsByKeyId: [String: URL] = [:]
+    private var activeActivityCount: Int = 0
+    private var idleShutdownWorkItem: DispatchWorkItem?
 
-    private let keyLifetimeSeconds = 1800
+    private let keyLifetimeSeconds = 300
+    private let idleShutdownGraceSeconds: TimeInterval = 1.0
 
     private init() {}
+
+    /// Acquire a scoped activity lease for an in-flight SSH operation; once all leases release,
+    /// `ssh-agent -D` automatically shuts down after `idleShutdownGraceSeconds`.
+    public func beginActivity() -> ActivityToken {
+        queue.sync {
+            idleShutdownWorkItem?.cancel()
+            idleShutdownWorkItem = nil
+            activeActivityCount += 1
+        }
+        return ActivityToken { [weak self] in
+            self?.endActivity()
+        }
+    }
+
+    private func endActivity() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.activeActivityCount = max(0, self.activeActivityCount - 1)
+            guard self.activeActivityCount == 0 else { return }
+            self.scheduleIdleShutdownLocked()
+        }
+    }
+
+    private func scheduleIdleShutdownLocked() {
+        idleShutdownWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.activeActivityCount == 0 else { return }
+            self.idleShutdownWorkItem = nil
+            self.terminateAndPurgeSelectorsLocked()
+        }
+        idleShutdownWorkItem = work
+        queue.asyncAfter(deadline: .now() + idleShutdownGraceSeconds, execute: work)
+    }
+
+    /// Re-synchronize active keys ONLY if another concurrent SSH activity is still holding the agent open;
+    /// otherwise let the pending idle shutdown tear down the entire agent cleanly without redundant key reloads.
+    public func resyncIfBusy(activeKeyIds: Set<String>) {
+        let isBusy: Bool = queue.sync { activeActivityCount > 0 }
+        if isBusy {
+            _ = try? syncActiveKeys(activeKeyIds: activeKeyIds)
+        }
+    }
 
     public func ensureRunning() throws -> String {
         try queue.sync { try ensureRunningLocked() }
@@ -299,7 +371,11 @@ public final class PrivateSSHAgent: @unchecked Sendable {
             }
 
             if targetKeys.isEmpty {
-                try clearAllIdentitiesLocked()
+                if activeActivityCount == 0 {
+                    terminateAndPurgeSelectorsLocked()
+                } else {
+                    try clearAllIdentitiesLocked()
+                }
                 return [:]
             }
 
@@ -394,11 +470,9 @@ public final class PrivateSSHAgent: @unchecked Sendable {
 
     public func shutdown() {
         queue.sync {
-            terminateAgentLocked()
-            for (_, url) in selectorURLsByKeyId {
-                try? FileManager.default.removeItem(at: url)
-            }
-            selectorURLsByKeyId.removeAll()
+            idleShutdownWorkItem?.cancel()
+            idleShutdownWorkItem = nil
+            terminateAndPurgeSelectorsLocked()
         }
     }
 
@@ -904,6 +978,8 @@ public final class PrivateSSHAgent: @unchecked Sendable {
 
         self.agentProcess = proc
         self.socketPath = sockURL.path
+        let pidURL = SecureFS.agentRuntimeDirectory.appendingPathComponent("agent.pid")
+        try? SecureFS.writePrivateFile(Data("\(proc.processIdentifier)\n".utf8), to: pidURL, mode: 0o600, excludeFromBackup: true)
         return sockURL.path
     }
 
@@ -925,6 +1001,14 @@ public final class PrivateSSHAgent: @unchecked Sendable {
         }
     }
 
+    private func terminateAndPurgeSelectorsLocked() {
+        terminateAgentLocked()
+        for (_, url) in selectorURLsByKeyId {
+            try? FileManager.default.removeItem(at: url)
+        }
+        selectorURLsByKeyId.removeAll()
+    }
+
     private func terminateAgentLocked() {
         if let proc = agentProcess {
             if proc.isRunning {
@@ -940,6 +1024,8 @@ public final class PrivateSSHAgent: @unchecked Sendable {
             try? FileManager.default.removeItem(atPath: sock)
             socketPath = nil
         }
+        let pidURL = SecureFS.agentRuntimeDirectory.appendingPathComponent("agent.pid")
+        try? FileManager.default.removeItem(at: pidURL)
     }
 
     /// Distinguish empty agent (`exit 1` + `"no identities"`) from genuine `ssh-add` failures (R-06).

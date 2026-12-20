@@ -8,12 +8,14 @@
     <string>Glass Monitor</string>
     <key>CFBundleExecutable</key>
     <string>GlassMonitor</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.uplayyou.glassmonitor</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>GlassMonitor</string>
+    <string>Glass Monitor</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

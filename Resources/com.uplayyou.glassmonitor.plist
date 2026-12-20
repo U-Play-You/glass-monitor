@@ -6,7 +6,7 @@
     <string>com.uplayyou.glassmonitor</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Applications/GlassMonitor.app/Contents/MacOS/GlassMonitor</string>
+        <string>/Applications/Glass Monitor.app/Contents/MacOS/GlassMonitor</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
