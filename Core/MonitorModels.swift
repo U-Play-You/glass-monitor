@@ -43,7 +43,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         refreshInterval: RefreshInterval = .tenMinutes,
         trafficMode: TrafficMode = .egressOnly,
         sshTimeoutSeconds: Int = 6,
-        useControlMaster: Bool = true,
+        useControlMaster: Bool = false,
         strictHostKeyChecking: Bool = true,
         isolateSSHConfig: Bool = true
     ) {
@@ -142,6 +142,7 @@ public struct ManagedSSHKey: Identifiable, Equatable, Sendable {
     public let keyType: String
     public let publicKey: String
     public let fingerprintSHA256: String
+    public let isHardwareSE: Bool
     public let createdAt: Date
 
     public init(
@@ -150,6 +151,7 @@ public struct ManagedSSHKey: Identifiable, Equatable, Sendable {
         keyType: String,
         publicKey: String,
         fingerprintSHA256: String,
+        isHardwareSE: Bool = true,
         createdAt: Date
     ) {
         self.id = id
@@ -157,6 +159,7 @@ public struct ManagedSSHKey: Identifiable, Equatable, Sendable {
         self.keyType = keyType
         self.publicKey = publicKey
         self.fingerprintSHA256 = fingerprintSHA256
+        self.isHardwareSE = isHardwareSE
         self.createdAt = createdAt
     }
 }

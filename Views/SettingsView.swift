@@ -9,7 +9,7 @@ public enum SettingsTab: String, CaseIterable {
     var title: String {
         switch self {
         case .hosts: return "主机与刷新"
-        case .vault: return "密钥与指纹库"
+        case .vault: return "安全隔区密钥与指纹"
         }
     }
 }
@@ -33,13 +33,11 @@ public final class SettingsEditorViewModel: ObservableObject {
     @Published public var scanHostInput: String = ""
     @Published public var scanPortInput: String = "22"
     @Published public var keyImportName: String = ""
-    @Published public var keyImportPEM: String = ""
     @Published public var revealedPEMPreview: String? = nil
     @Published public var revealedKeyName: String? = nil
     @Published public var statusMessage: String?
     @Published public var isBusy: Bool = false
     @Published public var importSheetVM: OnboardingImportViewModel? = nil
-    @Published public var passphraseSheetVM: PassphraseImportSheetViewModel? = nil
 
     public var isWindowVisible: Bool = false
     public var isAuthenticatingBiometrics: Bool { activeAuthContext != nil }
@@ -87,14 +85,11 @@ public final class SettingsEditorViewModel: ObservableObject {
         }
     }
 
-    /// Called on window focus loss (`windowDidResignKey`): hides any revealed key preview,
-    /// but does NOT invalidate an active Touch ID system prompt or passphrase sheet (which take key focus).
     public func handleWindowResignKey() {
-        guard !isAuthenticatingBiometrics && passphraseSheetVM == nil else { return }
+        guard !isAuthenticatingBiometrics else { return }
         clearSensitiveState()
     }
 
-    /// Immediately purge decrypted private key preview, pasted PEM buffer, pending passphrase import, and cancel any pending Touch ID request.
     public func clearSensitiveState() {
         previewAutoHideWork?.cancel()
         previewAutoHideWork = nil
@@ -103,9 +98,6 @@ public final class SettingsEditorViewModel: ObservableObject {
         activeAuthRequestId = nil
         revealedPEMPreview = nil
         revealedKeyName = nil
-        keyImportPEM = ""
-        passphraseSheetVM?.zeroAndClear()
-        passphraseSheetVM = nil
         scannedDiffs = []
         scannedTrustRevision = nil
         expectedFingerprintInput = ""
@@ -114,6 +106,11 @@ public final class SettingsEditorViewModel: ObservableObject {
     public var selectedIndex: Int? {
         guard let id = selectedServerId else { return nil }
         return servers.firstIndex { $0.id == id }
+    }
+
+    public func managedKey(for server: ServerConfig) -> ManagedSSHKey? {
+        guard let kid = server.managedKeyId, !kid.isEmpty else { return nil }
+        return managedKeys.first { $0.id == kid }
     }
 
     public var hasKeyChangeWarning: Bool {
@@ -134,7 +131,7 @@ public final class SettingsEditorViewModel: ObservableObject {
         )
         servers.append(item)
         selectedServerId = item.id
-        statusMessage = "已添加新主机，请填写 SSH 别名或 IP"
+        statusMessage = "已添加新主机，填写 SSH 别名或 IP 后点击「部署 SE 受限密钥」即可完成硬件密钥配置"
     }
 
     public func importFromSSHConfig() {
@@ -155,10 +152,10 @@ public final class SettingsEditorViewModel: ObservableObject {
                 candidates: candidates,
                 existingHostKeys: existingKeys,
                 isFirstLaunch: false,
-                onConfirm: { [weak self] selectedItems, migrateKeys, importFingerprints, _ in
+                onConfirm: { [weak self] selectedItems, importFingerprints, _ in
                     guard let self else { return }
                     self.importSheetVM = nil
-                    self.applySelectedImport(selectedItems, migrateKeys: migrateKeys, importFingerprints: importFingerprints)
+                    self.applySelectedImport(selectedItems, importFingerprints: importFingerprints)
                 },
                 onCancel: { [weak self] in
                     self?.importSheetVM = nil
@@ -166,18 +163,18 @@ public final class SettingsEditorViewModel: ObservableObject {
                 }
             )
             self.importSheetVM = vm
-            self.statusMessage = "已扫描到 \(candidates.count) 台主机，请勾选需要导入的服务器"
+            self.statusMessage = "已扫描到 \(candidates.count) 台主机，请勾选需要导入并自动部署安全隔区密钥的服务器"
         }
     }
 
     private func applySelectedImport(
         _ pickedItems: [OnboardingHostItem],
-        migrateKeys: Bool,
         importFingerprints: Bool
     ) {
         guard !pickedItems.isEmpty else { return }
         var merged = servers
         var existing = Set(merged.map { $0.sshHost.lowercased() })
+        var addedIds: Set<String> = []
         var added = 0
         for picked in pickedItems {
             let item = picked.server
@@ -188,31 +185,19 @@ public final class SettingsEditorViewModel: ObservableObject {
                 copy.isCore = merged.count < 4
                 merged.append(copy)
                 existing.insert(key)
+                addedIds.insert(copy.id)
                 added += 1
             }
         }
         let candidateFPs = pickedItems.compactMap(\.detectedFingerprint)
+        let currentSettings = settings
         isBusy = true
-        statusMessage = "正在导入所选主机、迁移私钥与 known_hosts 指纹..."
+        statusMessage = "正在导入主机、写入指纹，并在安全隔区生成独立 P-384 硬件密钥上传至远端 authorized_keys..."
         let snapshotServers = merged
+
         Task { [weak self] in
             guard let self else { return }
-            let finalServers: [ServerConfig]
-            var newlyImportedKeys = 0
-            var linkedServers = 0
-            var skippedCount = 0
-            if migrateKeys {
-                let report = await Task.detached(priority: .userInitiated) {
-                    await SSHKeyMigrator.migrateKeysForServers(snapshotServers)
-                }.value
-                finalServers = report.servers
-                newlyImportedKeys = report.newlyImportedKeys
-                linkedServers = report.linkedServers
-                skippedCount = report.skippedReasons.count
-            } else {
-                finalServers = snapshotServers
-            }
-
+            var finalServers = snapshotServers
             var importedFPs = 0
             var fpError: String? = nil
             if importFingerprints && !candidateFPs.isEmpty {
@@ -222,6 +207,39 @@ public final class SettingsEditorViewModel: ObservableObject {
                     }.value
                 } catch {
                     fpError = error.localizedDescription
+                }
+            }
+
+            var seDeployedCount = 0
+            var seFailedReasons: [String] = []
+            if HardwareSEP384.isAvailable {
+                let targets = finalServers.filter { addedIds.contains($0.id) }
+                if !targets.isEmpty {
+                    let allSnap = finalServers
+                    let batch = await Task.detached(priority: .userInitiated) {
+                        await SSHKeyProvisioner.provisionHardwareSEKeysBatch(
+                            for: targets,
+                            allServers: allSnap,
+                            settings: currentSettings
+                        )
+                    }.value
+                    let updatedById = Dictionary(uniqueKeysWithValues: batch.servers.map { ($0.id, $0) })
+                    for i in finalServers.indices {
+                        if let u = updatedById[finalServers[i].id] {
+                            finalServers[i] = u
+                        }
+                    }
+                    seDeployedCount = batch.succeededNames.count
+                    seFailedReasons = batch.failedReasons
+
+                    let toPersist = finalServers
+                    let replacedIds = batch.replacedLocalKeyIds
+                    try? await Task.detached(priority: .userInitiated) {
+                        try MonitorDatabase.shared.saveSettingsAndServers(settings: currentSettings, servers: toPersist)
+                        SSHKeyProvisioner.pruneUnreferencedReplacedKeys(replacedIds)
+                        SSHTelemetryClient.shared.teardownAllControlMasters()
+                    }.value
+                    self.onApply(finalServers, currentSettings)
                 }
             }
 
@@ -235,21 +253,12 @@ public final class SettingsEditorViewModel: ObservableObject {
             }
 
             var parts: [String] = []
-            if added > 0 { parts.append("已加入 \(added) 台主机") }
-            if newlyImportedKeys > 0 || linkedServers > 0 {
-                parts.append("加密迁移 \(newlyImportedKeys) 把私钥并关联 \(linkedServers) 台")
-            }
-            if importedFPs > 0 {
-                parts.append("从 known_hosts 导入 \(importedFPs) 条 RSA 指纹")
-            }
-            if let fpErr = fpError {
-                parts.append("指纹导入失败（\(fpErr)）")
-            }
-            if skippedCount > 0 {
-                parts.append("跳过 \(skippedCount) 台（私钥受密码保护或不可读）")
-            }
-            let summary = parts.isEmpty ? "无可更新项" : parts.joined(separator: "，")
-            self.statusMessage = "\(summary)（点击「保存并立即刷新」生效）"
+            if added > 0 { parts.append("已导入 \(added) 台主机") }
+            if seDeployedCount > 0 { parts.append("自动生成并部署 \(seDeployedCount) 台安全隔区 P-384 受限密钥") }
+            if importedFPs > 0 { parts.append("导入 \(importedFPs) 条 RSA 指纹") }
+            if let fpErr = fpError { parts.append("指纹导入失败（\(fpErr)）") }
+            if !seFailedReasons.isEmpty { parts.append("待手动重试 \(seFailedReasons.count) 台：\(seFailedReasons.joined(separator: "；"))") }
+            self.statusMessage = parts.isEmpty ? "无可更新项" : parts.joined(separator: "，")
             self.isBusy = false
         }
     }
@@ -262,7 +271,7 @@ public final class SettingsEditorViewModel: ObservableObject {
         } else {
             selectedServerId = servers[min(idx, servers.count - 1)].id
         }
-        statusMessage = "已删除所选主机（点击「保存并刷新」后生效）"
+        statusMessage = "已删除所选主机（点击「保存并立即刷新」生效）"
     }
 
     public func moveSelectedServer(offset: Int) {
@@ -288,6 +297,56 @@ public final class SettingsEditorViewModel: ObservableObject {
             guard let self else { return }
             let res = await SSHTelemetryClient.shared.testConnection(server: server, settings: currentSettings)
             self.statusMessage = res.summary
+            self.isBusy = false
+        }
+    }
+
+    public func provisionSESelectedServer() {
+        guard let idx = selectedIndex else { return }
+        let server = servers[idx]
+        guard SSHInputValidator.isSafeHostOrAlias(server.sshHost.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            statusMessage = "请先填写合法的 SSH 主机标识 / 别名"
+            return
+        }
+        guard HardwareSEP384.isAvailable else {
+            statusMessage = "当前设备不支持 Apple Silicon 安全隔区（Secure Enclave），请使用 classic 普通版分支"
+            return
+        }
+        isBusy = true
+        statusMessage = "正在为「\(server.name)」生成安全隔区 P-384 硬件密钥并向远端 authorized_keys 部署受限只读公钥..."
+        let allSnap = servers
+        let currentSettings = settings
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let res = try await Task.detached(priority: .userInitiated) {
+                    try await SSHKeyProvisioner.provisionHardwareSEKey(
+                        for: server,
+                        allServers: allSnap,
+                        settings: currentSettings
+                    )
+                }.value
+                if let liveIdx = self.servers.firstIndex(where: { $0.id == server.id }) {
+                    self.servers[liveIdx] = res.server
+                }
+                let toSave = self.servers
+                let replacedSet: Set<String> = res.replacedLocalKeyId.map { [$0] } ?? []
+                try await Task.detached(priority: .userInitiated) {
+                    try MonitorDatabase.shared.saveSettingsAndServers(settings: currentSettings, servers: toSave)
+                    SSHKeyProvisioner.pruneUnreferencedReplacedKeys(replacedSet)
+                    SSHTelemetryClient.shared.teardownAllControlMasters()
+                }.value
+                self.managedKeys = MonitorDatabase.shared.listManagedKeys()
+                if let fps = try? MonitorDatabase.shared.listVerifiedHostFingerprints() {
+                    self.fingerprints = fps
+                }
+                self.onApply(toSave, currentSettings)
+                self.statusMessage = "✅ 已为「\(res.server.name)」部署安全隔区 P-384 受限密钥（\(res.key.fingerprintSHA256)）· \(res.probeSummary)"
+            } catch {
+                self.managedKeys = MonitorDatabase.shared.listManagedKeys()
+                self.statusMessage = "SE 受限密钥部署失败：\(error.localizedDescription)"
+            }
             self.isBusy = false
         }
     }
@@ -327,93 +386,19 @@ public final class SettingsEditorViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Vault Key Actions (Background Validation + Strict Error Reporting)
-
-    public func importKeyFromFilePanel() {
-        let panel = NSOpenPanel()
-        panel.title = "选择 SSH 私钥文件导入加密数据库"
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.showsHiddenFiles = true
-        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh")
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-
-        let customName = keyImportName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalName = customName.isEmpty ? url.lastPathComponent : customName
-        isBusy = true
-        statusMessage = "正在验证并加密导入私钥「\(finalName)」..."
-
-        Task { [weak self] in
-            guard let self else { return }
-            enum FileImportOutcome {
-                case saved(ManagedSSHKey)
-                case needsPassphrase(Data)
-            }
-            do {
-                let outcome: FileImportOutcome = try await Task.detached(priority: .userInitiated) {
-                    let canonical = url.standardizedFileURL.path
-                    var st = stat()
-                    guard lstat(canonical, &st) == 0,
-                          (st.st_mode & S_IFMT) == S_IFREG,
-                          st.st_uid == getuid(),
-                          st.st_size >= 64,
-                          st.st_size <= 65_536 else {
-                        throw PrivateSSHAgentError.keyImportFailed("私钥文件无效、为符号链接或大小超出范围（64 B – 64 KiB）")
-                    }
-                    var rawBytes = try Data(contentsOf: URL(fileURLWithPath: canonical))
-                    do {
-                        let inspected = try PrivateSSHAgent.shared.inspectPEMData(rawBytes)
-                        VaultCrypto.zeroMemory(&rawBytes)
-                        var payload = inspected.storagePayload
-                        defer { VaultCrypto.zeroMemory(&payload) }
-                        let stored = try MonitorDatabase.shared.storeEncryptedKey(
-                            name: finalName,
-                            keyType: inspected.keyType,
-                            publicKey: inspected.publicKey,
-                            fingerprintSHA256: inspected.fingerprintSHA256,
-                            pemData: payload
-                        )
-                        return .saved(stored)
-                    } catch PrivateSSHAgentError.passphraseRequired {
-                        return .needsPassphrase(rawBytes)
-                    } catch {
-                        VaultCrypto.zeroMemory(&rawBytes)
-                        throw error
-                    }
-                }.value
-
-                switch outcome {
-                case .saved(let saved):
-                    self.managedKeys = MonitorDatabase.shared.listManagedKeys()
-                    self.keyImportName = ""
-                    self.statusMessage = "私钥「\(saved.name)」已使用 \(VaultCrypto.shared.currentBackendMode.rawValue) + AES-256-GCM 加密入库（\(saved.fingerprintSHA256)）"
-                case .needsPassphrase(let encryptedBytes):
-                    self.presentPassphraseImportSheet(
-                        keyName: finalName,
-                        sourceDescription: url.lastPathComponent,
-                        encryptedPEMData: encryptedBytes,
-                        clearClipboardOnSuccess: false
-                    )
-                }
-            } catch {
-                self.statusMessage = error.localizedDescription
-            }
-            self.isBusy = false
-        }
-    }
+    // MARK: - Hardware Secure Enclave Vault Key Actions
 
     public func generateDedicatedECDSAP384Key() {
         let customName = keyImportName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalName = customName.isEmpty ? "monitor-p384-\(managedKeys.count + 1)" : customName
+        let finalName = customName.isEmpty ? "se-p384-\(managedKeys.count + 1)" : customName
         isBusy = true
-        statusMessage = "正在内置加密库中生成专用 ECDSA P-384 密钥「\(finalName)」..."
+        statusMessage = "正在安全隔区（Secure Enclave）芯片内生成专用 ECDSA P-384 硬件密钥「\(finalName)」..."
 
         Task { [weak self] in
             guard let self else { return }
             do {
                 let saved: ManagedSSHKey = try await Task.detached(priority: .userInitiated) {
-                    let generated = try PrivateSSHAgent.shared.generateDedicatedECDSAP384Key(comment: "glassmonitor-\(finalName)")
+                    let generated = try PrivateSSHAgent.shared.generateDedicatedECDSAP384Key()
                     var payload = generated.storagePayload
                     defer { VaultCrypto.zeroMemory(&payload) }
                     return try MonitorDatabase.shared.storeEncryptedKey(
@@ -421,15 +406,16 @@ public final class SettingsEditorViewModel: ObservableObject {
                         keyType: generated.keyType,
                         publicKey: generated.publicKey,
                         fingerprintSHA256: generated.fingerprintSHA256,
-                        pemData: payload
+                        pemData: payload,
+                        isHardwareSE: true
                     )
                 }.value
                 self.managedKeys = MonitorDatabase.shared.listManagedKeys()
                 self.keyImportName = ""
-                let pubLine = Self.formattedPublicKeyLine(for: saved)
+                let pubLine = SSHKeyProvisioner.restrictedAuthorizedKeysLine(for: saved)
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(pubLine, forType: .string)
-                self.statusMessage = "已生成专用私钥「\(saved.name)」并存入加密数据库（公钥已复制到剪贴板，\(saved.fingerprintSHA256)）"
+                self.statusMessage = "已生成安全隔区硬件密钥「\(saved.name)」（受限 authorized_keys 条目已复制到剪贴板，\(saved.fingerprintSHA256)）"
             } catch {
                 self.statusMessage = error.localizedDescription
             }
@@ -438,131 +424,26 @@ public final class SettingsEditorViewModel: ObservableObject {
     }
 
     public func copyPublicKey(_ key: ManagedSSHKey) {
-        let pubLine = Self.formattedPublicKeyLine(for: key)
+        let cleanName = key.name.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == ".") }
+        let label = cleanName.isEmpty ? "glassmonitor-se" : "glassmonitor-\(cleanName)"
+        let pubLine = "\(key.keyType) \(key.publicKey) \(label)"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(pubLine, forType: .string)
-        statusMessage = "已复制「\(key.name)」的 OpenSSH 公钥到剪贴板（可追加至服务器 ~/.ssh/authorized_keys）"
+        statusMessage = "已复制「\(key.name)」的标准 OpenSSH 公钥到剪贴板"
     }
 
-    private static func formattedPublicKeyLine(for key: ManagedSSHKey) -> String {
-        let cleanName = key.name.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == ".") }
-        let label = cleanName.isEmpty ? "glassmonitor" : "glassmonitor-\(cleanName)"
-        return "\(key.keyType) \(key.publicKey) \(label)"
+    public func copyRestrictedPublicKey(_ key: ManagedSSHKey) {
+        let restrictedLine = SSHKeyProvisioner.restrictedAuthorizedKeysLine(for: key)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(restrictedLine, forType: .string)
+        statusMessage = "已复制「\(key.name)」的受限只读 authorized_keys 条目（绑定 ~/.ssh/glassmonitor-probe.sh,restrict）"
     }
 
-    private func presentPassphraseImportSheet(
-        keyName: String,
-        sourceDescription: String,
-        encryptedPEMData: Data,
-        clearClipboardOnSuccess: Bool
-    ) {
-        passphraseSheetVM?.zeroAndClear()
-        let vm = PassphraseImportSheetViewModel(
-            keyName: keyName,
-            sourceDescription: sourceDescription,
-            encryptedPEMData: encryptedPEMData,
-            clearClipboardOnSuccess: clearClipboardOnSuccess,
-            onImported: { [weak self] saved, didClearClipboard in
-                guard let self else { return }
-                self.passphraseSheetVM?.zeroAndClear()
-                self.passphraseSheetVM = nil
-                self.managedKeys = MonitorDatabase.shared.listManagedKeys()
-                self.keyImportName = ""
-                let clipNote = didClearClipboard ? "，并已清空剪贴板" : ""
-                self.statusMessage = "私钥「\(saved.name)」已解密并经 AES-256-GCM 存入内置数据库（\(saved.fingerprintSHA256)）\(clipNote)"
-            },
-            onCancel: { [weak self] in
-                self?.passphraseSheetVM?.zeroAndClear()
-                self?.passphraseSheetVM = nil
-                self?.statusMessage = "已取消带口令私钥导入"
-            }
-        )
-        self.passphraseSheetVM = vm
-        self.statusMessage = "私钥「\(keyName)」受口令保护，请在弹窗中输入口令以解密转存至内置加密数据库"
-    }
-
-    public func importKeyFromClipboard() {
-        guard let raw = NSPasteboard.general.string(forType: .string) else {
-            statusMessage = "剪贴板中没有文本内容"
-            return
-        }
-        importRawPEMText(raw, clearClipboardOnSuccess: true)
-    }
-
-    public func importKeyFromPastedPEM() {
-        let raw = keyImportPEM
-        keyImportPEM = "" // Clear UI text immediately regardless of outcome (L-02)
-        importRawPEMText(raw, clearClipboardOnSuccess: false)
-    }
-
-    private func importRawPEMText(_ raw: String, clearClipboardOnSuccess: Bool) {
-        let normalized = raw
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty, var data = (normalized + "\n").data(using: .utf8) else {
-            statusMessage = "请先粘贴或复制完整的 PEM 私钥内容"
-            return
-        }
-        let customName = keyImportName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalName = customName.isEmpty ? "Key-\(managedKeys.count + 1)" : customName
-        isBusy = true
-        statusMessage = "正在验证并加密导入私钥「\(finalName)」..."
-
-        Task { [weak self] in
-            guard let self else { return }
-            enum TextImportOutcome {
-                case saved(ManagedSSHKey)
-                case needsPassphrase(Data)
-            }
-            do {
-                let outcome: TextImportOutcome = try await Task.detached(priority: .userInitiated) {
-                    var rawBytes = data
-                    do {
-                        let inspected = try PrivateSSHAgent.shared.inspectPEMData(rawBytes)
-                        VaultCrypto.zeroMemory(&rawBytes)
-                        var payload = inspected.storagePayload
-                        defer { VaultCrypto.zeroMemory(&payload) }
-                        let stored = try MonitorDatabase.shared.storeEncryptedKey(
-                            name: finalName,
-                            keyType: inspected.keyType,
-                            publicKey: inspected.publicKey,
-                            fingerprintSHA256: inspected.fingerprintSHA256,
-                            pemData: payload
-                        )
-                        return .saved(stored)
-                    } catch PrivateSSHAgentError.passphraseRequired {
-                        return .needsPassphrase(rawBytes)
-                    } catch {
-                        VaultCrypto.zeroMemory(&rawBytes)
-                        throw error
-                    }
-                }.value
-                VaultCrypto.zeroMemory(&data)
-
-                switch outcome {
-                case .saved(let saved):
-                    if clearClipboardOnSuccess {
-                        NSPasteboard.general.clearContents()
-                    }
-                    self.managedKeys = MonitorDatabase.shared.listManagedKeys()
-                    self.keyImportName = ""
-                    let clipNote = clearClipboardOnSuccess ? "，并已清空剪贴板" : ""
-                    self.statusMessage = "私钥「\(saved.name)」已加密入库（\(saved.fingerprintSHA256)）\(clipNote)"
-                case .needsPassphrase(let encryptedBytes):
-                    self.presentPassphraseImportSheet(
-                        keyName: finalName,
-                        sourceDescription: clearClipboardOnSuccess ? "剪贴板" : "粘贴文本",
-                        encryptedPEMData: encryptedBytes,
-                        clearClipboardOnSuccess: clearClipboardOnSuccess
-                    )
-                }
-            } catch {
-                VaultCrypto.zeroMemory(&data)
-                self.statusMessage = error.localizedDescription
-            }
-            self.isBusy = false
-        }
+    public func copyRemoteProbeScript() {
+        let script = SSHKeyProvisioner.buildRemoteGuardScript()
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(script, forType: .string)
+        statusMessage = "已复制远端只读探针脚本内容（可手动保存至服务器 ~/.ssh/glassmonitor-probe.sh 并设 chmod 700）"
     }
 
     public func deleteManagedKey(_ key: ManagedSSHKey) {
@@ -577,7 +458,6 @@ public final class SettingsEditorViewModel: ObservableObject {
             do {
                 try await Task.detached(priority: .userInitiated) {
                     defer {
-                        // R-06: Always tear down ControlMasters even if agent sync throws!
                         SSHTelemetryClient.shared.teardownAllControlMasters()
                     }
                     try MonitorDatabase.shared.deleteManagedKey(id: key.id)
@@ -587,10 +467,10 @@ public final class SettingsEditorViewModel: ObservableObject {
                     self.servers[i].managedKeyId = nil
                 }
                 self.managedKeys = MonitorDatabase.shared.listManagedKeys()
-                self.statusMessage = "已确认从加密数据库、私有 ssh-agent 与复用会话中撤销私钥「\(key.name)」"
+                self.statusMessage = "已从加密数据库、进程内 SSH Agent 与复用会话中撤销硬件密钥引用「\(key.name)」"
             } catch {
                 self.managedKeys = MonitorDatabase.shared.listManagedKeys()
-                self.statusMessage = "撤销私钥失败：\(error.localizedDescription)"
+                self.statusMessage = "撤销密钥失败：\(error.localizedDescription)"
             }
             self.isBusy = false
         }
@@ -608,10 +488,8 @@ public final class SettingsEditorViewModel: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             do {
-                try await BiometricGate.authenticate(context: ctx, reason: "验证身份以临时查看托管 SSH 私钥「\(key.name)」")
-                // Re-activate accessory app and bring settings window straight back to front after Touch ID sheet closes.
+                try await BiometricGate.authenticate(context: ctx, reason: "验证身份以查看安全隔区硬件密钥「\(key.name)」信息")
                 self.onBringWindowToFront?()
-                // Re-verify window visibility, active tab, lock state, and request ID before decrypting! (H-01)
                 guard self.activeAuthRequestId == reqId,
                       self.isWindowVisible,
                       self.activeTab == .vault,
@@ -620,27 +498,25 @@ public final class SettingsEditorViewModel: ObservableObject {
                     self.isBusy = false
                     return
                 }
-                var pem = try MonitorDatabase.shared.loadDecryptedKeyPEM(id: key.id)
-                let text: String
-                if let kcPath = PrivateSSHAgent.parseAppleKeychainReference(from: pem) {
-                    text = """
-                    [旧版外部路径引用记录 · 待迁移]
-                    原磁盘路径：\(kcPath)
-                    公钥指纹：\(key.fingerprintSHA256)
-                    说明：当前版本已将所有私钥统一以明文 PEM 形态经 AES-256-GCM 存入内置数据库，不再依赖 ~/.ssh/ 外部文件。请撤销此条目后重新导入（支持输入口令一次性解密转存）或生成专用 ECDSA P-384 密钥。
-                    """
-                } else {
-                    text = String(data: pem, encoding: .utf8) ?? ""
-                }
-                VaultCrypto.zeroMemory(&pem)
+                var payload = try MonitorDatabase.shared.loadDecryptedKeyPEM(id: key.id)
+                let toidBytes = HardwareSEP384.parseTokenOID(from: payload)?.count ?? 0
+                VaultCrypto.zeroMemory(&payload)
+
+                let text = """
+                [Apple Silicon 安全隔区（Secure Enclave）硬件绑定密钥 · 物理不可导出]
+                密钥名称：\(key.name)
+                算法规格：\(key.keyType)（384-bit 硬件椭圆曲线 · unlockedDevice · TokenOID \(toidBytes) B）
+                公钥指纹：\(key.fingerprintSHA256)
+                受限公钥：\(SSHKeyProvisioner.restrictedAuthorizedKeysLine(for: key))
+                安全说明：私钥在安全隔区芯片内生成并永久驻留，数据库中仅经 AES-256-GCM 封存硬件 Token 引用（ctkd ObjectID），任何应用（包括本程序自身）均无法读取或导出明文私钥。
+                """
 
                 self.revealedKeyName = key.name
                 self.revealedPEMPreview = text
-                self.statusMessage = "已临时显示私钥（20 秒后或关闭/失焦窗口时自动销毁）"
+                self.statusMessage = "已显示安全隔区硬件密钥信息（20 秒后或关闭/失焦窗口时自动隐藏）"
                 self.isBusy = false
                 self.onBringWindowToFront?()
 
-                // Release biometric-in-progress guard after focus returns to settingsWindow so subsequent resignKey still clears preview.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                     Task { @MainActor [weak self] in
                         guard let self, self.activeAuthRequestId == reqId else { return }
@@ -652,7 +528,7 @@ public final class SettingsEditorViewModel: ObservableObject {
                 let hideWork = DispatchWorkItem { [weak self] in
                     Task { @MainActor [weak self] in
                         self?.clearSensitiveState()
-                        self?.statusMessage = "私钥预览已自动隐藏并清理"
+                        self?.statusMessage = "密钥详情已自动隐藏"
                     }
                 }
                 self.previewAutoHideWork = hideWork
@@ -666,7 +542,7 @@ public final class SettingsEditorViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Fingerprint Actions (Explicit Key-Change Detection & Out-of-Band Comparison)
+    // MARK: - Fingerprint Actions
 
     public func scanManualHostFingerprint() {
         let host = scanHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -692,7 +568,6 @@ public final class SettingsEditorViewModel: ObservableObject {
     }
 
     private func presentScannedFingerprints(_ scanned: [TrustedHostFingerprint]) {
-        // R-02: Fail-closed if existing fingerprint store cannot be verified!
         let existingList: [TrustedHostFingerprint]
         do {
             existingList = try MonitorDatabase.shared.listVerifiedHostFingerprints()
@@ -731,7 +606,6 @@ public final class SettingsEditorViewModel: ObservableObject {
     public func trustScannedFingerprints(confirmOverwriteChanged: Bool) {
         guard !scannedDiffs.isEmpty else { return }
 
-        // R-04: When an expected out-of-band fingerprint is provided, trust ONLY the exact matching public key!
         let expected = expectedFingerprintInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetDiffs: [ScannedFingerprintDiff]
         if !expected.isEmpty {
@@ -793,7 +667,7 @@ public final class SettingsEditorViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Global & Atomic Save (Strict Pre-Validation)
+    // MARK: - Global & Atomic Save
 
     public func resetTraffic(serverId: String? = nil) {
         do {
@@ -844,7 +718,7 @@ public final class SettingsEditorViewModel: ObservableObject {
             s.name = String(s.name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(10))
             if s.name.isEmpty { s.name = String(host.prefix(10)) }
             s.username = user
-            s.identityFile = s.identityFile?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            s.identityFile = nil
             s.networkInterface = iface
             s.billingResetDay = min(max(s.billingResetDay, 1), 28)
             cleaned.append(s)
@@ -893,7 +767,7 @@ public struct SettingsRootView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 210)
+                .frame(width: 240)
 
                 Spacer()
 
@@ -950,12 +824,12 @@ public struct SettingsRootView: View {
                 Label("独立 ssh_config", systemImage: "lock.shield")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                    .help("运行时始终使用数据库生成的私有 ssh_config，不读取 ~/.ssh/config")
+                    .help(Text(verbatim: "运行时始终使用数据库生成的私有 ssh_config，不读取 ~/.ssh/config"))
 
                 Spacer(minLength: 8)
 
                 if let msg = editor.statusMessage {
-                    Text(msg)
+                    Text(verbatim: msg)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -972,7 +846,7 @@ public struct SettingsRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(item: $editor.importSheetVM) { sheetVM in
             OnboardingImportView(vm: sheetVM)
-                .frame(width: 580, height: 520)
+                .frame(width: 600, height: 560)
         }
     }
 
@@ -988,10 +862,20 @@ public struct SettingsRootView: View {
                                 .fill(srv.enabled ? Color.green : Color.secondary.opacity(0.4))
                                 .frame(width: 7, height: 7)
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(srv.name.isEmpty ? "(未命名)" : srv.name)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .lineLimit(1)
-                                Text(srv.sshHost.isEmpty ? "待填主机" : srv.sshHost)
+                                HStack(spacing: 4) {
+                                    Text(verbatim: srv.name.isEmpty ? "(未命名)" : srv.name)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .lineLimit(1)
+                                    if editor.managedKey(for: srv)?.isHardwareSE == true {
+                                        Text("SE")
+                                            .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                                            .foregroundStyle(.green)
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 0.5)
+                                            .background(Capsule().fill(Color.green.opacity(0.15)))
+                                    }
+                                }
+                                Text(verbatim: srv.sshHost.isEmpty ? "待填主机" : srv.sshHost)
                                     .font(.system(size: 10.5, design: .monospaced))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -1034,10 +918,12 @@ public struct SettingsRootView: View {
                         .disabled(editor.selectedIndex == nil || (editor.selectedIndex ?? 0) >= editor.servers.count - 1)
                     }
 
-                    Button("导入 ssh config（默认迁移私钥）") { editor.importFromSSHConfig() }
-                        .disabled(editor.isBusy)
-                        .controlSize(.small)
-                        .frame(maxWidth: .infinity)
+                    Button { editor.importFromSSHConfig() } label: {
+                        Text(verbatim: "从 ~/.ssh/config 导入主机...")
+                    }
+                    .disabled(editor.isBusy)
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity)
                 }
                 .padding(8)
             }
@@ -1053,17 +939,40 @@ public struct SettingsRootView: View {
     @ViewBuilder
     private var hostDetailPane: some View {
         if let idx = editor.selectedIndex {
+            let hasSEKey = editor.managedKey(for: editor.servers[idx])?.isHardwareSE == true
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack {
+                    HStack(spacing: 8) {
                         Text("主机连接配置")
                             .font(.system(size: 13.5, weight: .semibold))
+                        if hasSEKey {
+                            Label("SE 硬件受限密钥", systemImage: "cpu.fill")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.green.opacity(0.14)))
+                        } else {
+                            Label("待部署 SE 密钥", systemImage: "exclamationmark.shield")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.orange.opacity(0.14)))
+                        }
                         Spacer()
+                        Button(hasSEKey ? "轮换 SE 受限密钥" : "部署 SE 受限密钥") {
+                            editor.provisionSESelectedServer()
+                        }
+                        .disabled(editor.isBusy || !HardwareSEP384.isAvailable)
+                        .controlSize(.small)
+                        .help(Text(verbatim: "在 Apple Silicon 安全隔区生成独立 P-384 硬件密钥，并向远端 ~/.ssh/authorized_keys 写入一条绑定 ~/.ssh/glassmonitor-probe.sh,restrict 的只读监控公钥（绝不删除原有日常登录公钥）"))
+
                         Button("扫描 RSA 指纹") { editor.scanFingerprintForSelectedServer() }
                             .disabled(editor.isBusy)
                             .controlSize(.small)
 
-                        Button(editor.isBusy ? "探测中..." : "测试 SSH 连接") { editor.testSelectedServer() }
+                        Button(editor.isBusy ? "处理中..." : "测试 SSH 连接") { editor.testSelectedServer() }
                             .disabled(editor.isBusy)
                             .controlSize(.small)
                     }
@@ -1101,24 +1010,14 @@ public struct SettingsRootView: View {
                         }
                     }
 
-                    HStack(spacing: 12) {
-                        formRow("认证私钥来源") {
-                            Picker("", selection: managedKeyBinding(idx: idx)) {
-                                Text("使用外部路径 / ~/.ssh/config").tag("")
-                                ForEach(editor.managedKeys) { key in
-                                    Text("🔒 加密库：\(key.name) (\(key.keyType))").tag(key.id)
-                                }
-                            }
-                            .labelsHidden()
-                        }
-
-                        if editor.servers[idx].managedKeyId == nil {
-                            formRow("外部私钥路径（可选）") {
-                                TextField("例如：~/.ssh/id_ecdsa", text: optionalStringBinding(idx: idx, keyPath: \.identityFile))
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(.body, design: .monospaced))
+                    formRow("绑定的安全隔区硬件密钥") {
+                        Picker("", selection: managedKeyBinding(idx: idx)) {
+                            Text("未绑定（点击右上角「部署 SE 受限密钥」自动生成部署）").tag("")
+                            ForEach(editor.managedKeys) { key in
+                                Text(verbatim: "🛡️ SE 硬件芯片：\(key.name) (\(key.keyType))").tag(key.id)
                             }
                         }
+                        .labelsHidden()
                     }
 
                     Divider()
@@ -1181,13 +1080,15 @@ public struct SettingsRootView: View {
                     .foregroundStyle(.secondary)
                 Text("尚未添加监控主机")
                     .font(.system(size: 14, weight: .semibold))
-                Text("点击左下角「+」手动添加，或一键导入 ~/.ssh/config 并自动加密迁移私钥。")
+                Text(verbatim: "点击左下角「+」手动添加，或从 ~/.ssh/config 一键导入主机并由安全隔区芯片自动生成部署受限监控密钥。")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                 HStack(spacing: 10) {
-                    Button("从 ~/.ssh/config 导入并迁移私钥") { editor.importFromSSHConfig() }
-                        .disabled(editor.isBusy)
-                        .buttonStyle(.borderedProminent)
+                    Button { editor.importFromSSHConfig() } label: {
+                        Text(verbatim: "从 ~/.ssh/config 导入并生成 SE 密钥")
+                    }
+                    .disabled(editor.isBusy)
+                    .buttonStyle(.borderedProminent)
                     Button("手动添加主机") { editor.addNewServer() }
                 }
             }
@@ -1195,49 +1096,64 @@ public struct SettingsRootView: View {
         }
     }
 
-    // MARK: - Tab 2: Encrypted Keys & Fingerprints Vault
+    // MARK: - Tab 2: Secure Enclave Hardware Keys & Fingerprints Vault
 
     private var vaultTabView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("托管 SSH 私钥库（Keychain + AES-256-GCM · 自包含加密存储）")
+                    HStack(spacing: 8) {
+                        Text(verbatim: "安全隔区硬件密钥库（\(VaultCrypto.shared.currentBackendMode.rawValue)）")
                             .font(.system(size: 13, weight: .semibold))
                         Spacer()
-                        Button("生成专用 P-384 密钥") { editor.generateDedicatedECDSAP384Key() }
-                            .disabled(editor.isBusy)
+                        TextField("可选密钥别名（如 prod-se）", text: $editor.keyImportName)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 170)
+                        Button("手动生成 SE 硬件 P-384") { editor.generateDedicatedECDSAP384Key() }
+                            .disabled(editor.isBusy || !HardwareSEP384.isAvailable)
                             .controlSize(.small)
-                        Button("从文件导入私钥...") { editor.importKeyFromFilePanel() }
+                        Button("复制只读探针脚本") { editor.copyRemoteProbeScript() }
                             .disabled(editor.isBusy)
                             .controlSize(.small)
                     }
 
-                    Text("说明：所有导入或生成的私钥均以解密后的 PEM 形态经 AES-256-GCM（Keychain 256-bit 主密钥）存入内置数据库，导入后彻底脱离 ~/.ssh/ 磁盘文件依赖（支持导入带口令私钥一次性解密转存，不修改原文件）。后台仅按需加载已启用主机引用的私钥（30 分钟 TTL，锁屏/休眠自动清空）。")
+                    Text(verbatim: "安全架构：主密钥与每把监控密钥均在 Apple Silicon 安全隔区芯片内生成并永久驻留（物理不可导出），签名通过进程内 LOCAL_PEERPID + 父进程链强校验 Agent 完成（零外部 ssh-agent 子进程，仅允许本应用直接拉起的 /usr/bin/ssh 请求签名）。\n注意：部署安全隔区受限密钥会在目标服务器的 ~/.ssh/authorized_keys 中多放一条绑定 command=\"~/.ssh/glassmonitor-probe.sh\",restrict 的只读监控公钥（绝不删除远端原有的日常登录公钥）。若无法接受在远端 authorized_keys 中多放一个密钥，请使用仓库 classic 普通版分支。")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     if editor.managedKeys.isEmpty {
-                        Text("暂未导入托管私钥。")
+                        Text("暂未生成安全隔区硬件密钥。可在主机页点击「部署 SE 受限密钥」自动生成部署，或点击右上角手动生成。")
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(editor.managedKeys) { key in
                             HStack(spacing: 8) {
-                                Image(systemName: "key.fill")
-                                    .foregroundStyle(.orange)
+                                Image(systemName: "cpu.fill")
+                                    .foregroundStyle(.green)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("\(key.name)  (\(key.keyType))")
-                                        .font(.system(size: 12, weight: .medium))
-                                    Text(key.fingerprintSHA256)
+                                    HStack(spacing: 6) {
+                                        Text(verbatim: "\(key.name)  (\(key.keyType))")
+                                            .font(.system(size: 12, weight: .medium))
+                                        Text("SE 硬件芯片 · 私钥不可导出")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .foregroundStyle(.green)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.green.opacity(0.14)))
+                                    }
+                                    Text(verbatim: key.fingerprintSHA256)
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
+                                Button("复制受限公钥") { editor.copyRestrictedPublicKey(key) }
+                                    .disabled(editor.isBusy)
+                                    .controlSize(.small)
                                 Button("复制公钥") { editor.copyPublicKey(key) }
                                     .disabled(editor.isBusy)
                                     .controlSize(.small)
-                                Button("Touch ID 临时查看") { editor.revealManagedKeyWithBiometrics(key) }
+                                Button("Touch ID 查看") { editor.revealManagedKeyWithBiometrics(key) }
                                     .disabled(editor.isBusy)
                                     .controlSize(.small)
                                 Button("撤销并删除") { editor.deleteManagedKey(key) }
@@ -1252,55 +1168,22 @@ public struct SettingsRootView: View {
                     if let preview = editor.revealedPEMPreview {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
-                                Text("临时私钥预览：\(editor.revealedKeyName ?? "")（20 秒或失焦/关闭自动销毁）")
+                                Text(verbatim: "安全隔区硬件密钥详情：\(editor.revealedKeyName ?? "")（20 秒或失焦/关闭自动隐藏）")
                                     .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(.orange)
+                                    .foregroundStyle(.green)
                                 Spacer()
                                 Button("立即隐藏") { editor.clearSensitiveState() }
                                     .controlSize(.mini)
                             }
                             ScrollView {
-                                Text(preview)
+                                Text(verbatim: preview)
                                     .font(.system(size: 10, design: .monospaced))
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .frame(height: 85)
+                            .frame(height: 92)
                         }
                         .padding(8)
-                        .background(RoundedRectangle(cornerRadius: 8).stroke(Color.orange.opacity(0.6)))
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            TextField("私钥别名（可选，例如 prod-p384）", text: $editor.keyImportName)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 230)
-                            Button("从剪贴板直接加密入库") { editor.importKeyFromClipboard() }
-                                .disabled(editor.isBusy)
-                                .controlSize(.small)
-                            Spacer()
-                            Button("将下方文本加密入库") { editor.importKeyFromPastedPEM() }
-                                .disabled(editor.isBusy || editor.keyImportPEM.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                                .controlSize(.small)
-                        }
-
-                        ZStack(alignment: .topLeading) {
-                            TextEditor(text: $editor.keyImportPEM)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .scrollContentBackground(.hidden)
-                                .padding(4)
-                                .frame(height: 68)
-                            if editor.keyImportPEM.isEmpty {
-                                Text("或按 ⌘V 粘贴多行 PEM 私钥全文（入库、切页或失焦后自动清空）")
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundStyle(.secondary.opacity(0.7))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 6)
-                                    .allowsHitTesting(false)
-                            }
-                        }
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.14), lineWidth: 0.7))
+                        .background(RoundedRectangle(cornerRadius: 8).stroke(Color.green.opacity(0.6)))
                     }
                 }
 
@@ -1356,12 +1239,12 @@ public struct SettingsRootView: View {
 
                             ForEach(editor.scannedDiffs) { diff in
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("\(diff.candidate.knownHostsTarget)  [\(diff.candidate.keyType)]  新: \(diff.candidate.fingerprintSHA256)")
+                                    Text(verbatim: "\(diff.candidate.knownHostsTarget)  [\(diff.candidate.keyType)]  新: \(diff.candidate.fingerprintSHA256)")
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundStyle(diff.isKeyChanged ? .red : .primary)
                                         .textSelection(.enabled)
                                     if let old = diff.existingMatch, diff.isKeyChanged {
-                                        Text("    旧已信任指纹: \(old.fingerprintSHA256)")
+                                        Text(verbatim: "    旧已信任指纹: \(old.fingerprintSHA256)")
                                             .font(.system(size: 10, design: .monospaced))
                                             .foregroundStyle(.orange)
                                     }
@@ -1382,9 +1265,9 @@ public struct SettingsRootView: View {
                                 Image(systemName: fp.trustOrigin == .manualVerified ? "checkmark.shield.fill" : "shield.lefthalf.filled")
                                     .foregroundStyle(fp.trustOrigin == .manualVerified ? .green : .orange)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("\(fp.knownHostsTarget)  (\(fp.keyType))  [\(fp.trustOrigin == .manualVerified ? "人工核验" : "TOFU 自动记录")]")
+                                    Text(verbatim: "\(fp.knownHostsTarget)  (\(fp.keyType))  [\(fp.trustOrigin == .manualVerified ? "人工核验" : "TOFU 自动记录")]")
                                         .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                                    Text(fp.fingerprintSHA256)
+                                    Text(verbatim: fp.fingerprintSHA256)
                                         .font(.system(size: 10.5, design: .monospaced))
                                         .foregroundStyle(.secondary)
                                 }
@@ -1399,10 +1282,6 @@ public struct SettingsRootView: View {
                 }
             }
             .padding(18)
-        }
-        .sheet(item: $editor.passphraseSheetVM) { sheetVM in
-            PassphraseImportSheetView(vm: sheetVM)
-                .frame(width: 440)
         }
     }
 
@@ -1496,7 +1375,7 @@ public struct SettingsRootView: View {
     }
 }
 
-// MARK: - Interactive First-Launch & SSH Config Import Selection Onboarding
+// MARK: - Interactive First-Launch & `~/.ssh/config` Import Onboarding (Pure Secure Enclave Auto-Provisioning)
 
 public struct OnboardingHostItem: Identifiable, Sendable {
     public var id: String { server.id }
@@ -1511,21 +1390,20 @@ public struct OnboardingHostItem: Identifiable, Sendable {
 public final class OnboardingImportViewModel: ObservableObject, Identifiable {
     public let id = UUID()
     @Published public var items: [OnboardingHostItem]
-    @Published public var migratePrivateKeys: Bool = true
     @Published public var importKnownHostsFingerprints: Bool = true
     @Published public var openVaultAfterImport: Bool
     @Published public var isBusy: Bool = false
     @Published public var statusText: String?
 
     public let isFirstLaunch: Bool
-    private let onConfirm: ([OnboardingHostItem], Bool, Bool, Bool) -> Void
+    private let onConfirm: ([OnboardingHostItem], Bool, Bool) -> Void
     private let onCancel: () -> Void
 
     public init(
         candidates: [DiscoveredSSHHostCandidate],
         existingHostKeys: Set<String> = [],
         isFirstLaunch: Bool,
-        onConfirm: @escaping ([OnboardingHostItem], Bool, Bool, Bool) -> Void,
+        onConfirm: @escaping ([OnboardingHostItem], Bool, Bool) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.isFirstLaunch = isFirstLaunch
@@ -1542,7 +1420,6 @@ public final class OnboardingImportViewModel: ObservableObject, Identifiable {
             )
         }
         self.items = mapped
-        // Open settings automatically after first launch only if some selected hosts still lack known_hosts RSA fingerprints.
         let anyMissingFP = mapped.contains { $0.selected && $0.detectedFingerprint == nil }
         self.openVaultAfterImport = isFirstLaunch && anyMissingFP
     }
@@ -1567,7 +1444,7 @@ public final class OnboardingImportViewModel: ObservableObject, Identifiable {
         let picked = items.filter { $0.selected && !$0.alreadyExists }
         guard !picked.isEmpty else { return }
         isBusy = true
-        onConfirm(picked, migratePrivateKeys, importKnownHostsFingerprints, openVaultAfterImport)
+        onConfirm(picked, importKnownHostsFingerprints, openVaultAfterImport)
     }
 
     public func cancel() {
@@ -1590,10 +1467,10 @@ public struct OnboardingImportView: View {
                         .resizable()
                         .interpolation(.high)
                         .frame(width: 28, height: 28)
-                    Text(vm.isFirstLaunch ? "欢迎使用 Glass Monitor · 选择要监控的服务器" : "从 ~/.ssh/config 选择要导入的服务器")
+                    Text(verbatim: vm.isFirstLaunch ? "欢迎使用 Glass Monitor（安全隔区版）· 选择要监控的服务器" : "从 ~/.ssh/config 选择要导入的服务器")
                         .font(.system(size: 15, weight: .semibold))
                 }
-                Text("已从 ~/.ssh/config 与 ~/.ssh/known_hosts 扫描到以下 \(vm.items.count) 台主机。确认后将把所选主机的配置存入本地数据库并生成独立 ssh_config，后续运行不再读取 ~/.ssh/config。")
+                Text(verbatim: "已从 ~/.ssh/config 与 ~/.ssh/known_hosts 扫描到以下 \(vm.items.count) 台主机。确认后不会复制本机 ~/.ssh 原有私钥，而是由 Apple Silicon 安全隔区芯片自动为每台主机生成独立的 P-384 硬件密钥，并通过既有 SSH 登录上传受限只读公钥。")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1631,7 +1508,7 @@ public struct OnboardingImportView: View {
 
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
-                                    Text(item.server.name)
+                                    Text(verbatim: item.server.name)
                                         .font(.system(size: 12.5, weight: .semibold))
                                     if item.alreadyExists {
                                         Text("已存在")
@@ -1644,7 +1521,7 @@ public struct OnboardingImportView: View {
                                 }
                                 let userPrefix = item.server.username.map { "\($0)@" } ?? ""
                                 let portSuffix = ":\(item.server.port ?? 22)"
-                                Text("\(userPrefix)\(item.server.effectiveHostname)\(portSuffix)")
+                                Text(verbatim: "\(userPrefix)\(item.server.effectiveHostname)\(portSuffix)")
                                     .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(.secondary)
                             }
@@ -1666,23 +1543,17 @@ public struct OnboardingImportView: View {
                                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.green.opacity(0.11)))
                                 }
 
-                                if let keyName = item.detectedKeyName {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "key.fill")
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(.orange)
-                                        Text(keyName)
-                                            .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.orange.opacity(0.10)))
-                                } else {
-                                    Text("无本地私钥")
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(.secondary.opacity(0.75))
+                                HStack(spacing: 4) {
+                                    Image(systemName: "cpu.fill")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.green)
+                                    Text(verbatim: item.detectedKeyName.map { "经 \($0) 部署 SE" } ?? "经 SSH Agent 部署 SE")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
                                 }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(Color.green.opacity(0.10)))
                             }
                         }
                         .padding(.horizontal, 12)
@@ -1701,23 +1572,26 @@ public struct OnboardingImportView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 8) {
-                Toggle("默认将所选主机的 SSH 私钥加密迁移至本地密钥库（AES-256-GCM + 自动去重）", isOn: $vm.migratePrivateKeys)
-                    .font(.system(size: 12))
-                    .disabled(vm.isBusy)
+                Text(verbatim: "⚠️ 重要提示：安全隔区版会在所选服务器的 ~/.ssh/authorized_keys 中多放一条绑定 command=\"~/.ssh/glassmonitor-probe.sh\",restrict 的只读监控公钥（绝不删除远端原有的登录公钥）。若无法接受在远端 authorized_keys 中多放一个密钥，请改用仓库 classic 普通版分支。")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                Toggle("默认从 ~/.ssh/known_hosts 导入所选主机的 ssh-rsa 主机指纹（HMAC 校验保护）", isOn: $vm.importKnownHostsFingerprints)
-                    .font(.system(size: 12))
-                    .disabled(vm.isBusy)
+                Toggle(isOn: $vm.importKnownHostsFingerprints) {
+                    Text(verbatim: "默认从 ~/.ssh/known_hosts 导入所选主机的 ssh-rsa 主机指纹（HMAC 校验保护）")
+                }
+                .font(.system(size: 12))
+                .disabled(vm.isBusy)
 
                 if vm.isFirstLaunch {
-                    Toggle("导入完成后打开「管理主机与密钥库」以便微调设置或补扫指纹", isOn: $vm.openVaultAfterImport)
+                    Toggle("导入完成后打开「管理主机与密钥库」以便微调配额或补扫指纹", isOn: $vm.openVaultAfterImport)
                         .font(.system(size: 12))
                         .disabled(vm.isBusy)
                 }
 
                 HStack {
                     if let status = vm.statusText {
-                        Text(status)
+                        Text(verbatim: status)
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
@@ -1728,152 +1602,16 @@ public struct OnboardingImportView: View {
                     }
                     .disabled(vm.isBusy)
 
-                    Button(vm.isBusy ? "正在导入并加密迁移..." : "加入监控（\(vm.selectedCount) 台）") {
+                    Button(vm.isBusy ? "正在生成并部署 SE 受限密钥..." : "生成 SE 密钥并加入监控（\(vm.selectedCount) 台）") {
                         vm.confirmSelection()
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(vm.selectedCount == 0 || vm.isBusy)
+                    .disabled(vm.selectedCount == 0 || vm.isBusy || !HardwareSEP384.isAvailable)
                 }
                 .padding(.top, 4)
             }
             .padding(16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
-
-// MARK: - Passphrase Prompt Sheet for Encrypted PEM Import
-
-@MainActor
-public final class PassphraseImportSheetViewModel: ObservableObject, Identifiable {
-    public let id = UUID()
-    public let keyName: String
-    public let sourceDescription: String
-    private var encryptedPEMData: Data
-    private let clearClipboardOnSuccess: Bool
-    private let onImported: (ManagedSSHKey, Bool) -> Void
-    private let onCancel: () -> Void
-
-    @Published public var passphrase: String = ""
-    @Published public var errorMessage: String? = nil
-    @Published public var isSubmitting: Bool = false
-
-    public init(
-        keyName: String,
-        sourceDescription: String,
-        encryptedPEMData: Data,
-        clearClipboardOnSuccess: Bool,
-        onImported: @escaping (ManagedSSHKey, Bool) -> Void,
-        onCancel: @escaping () -> Void
-    ) {
-        self.keyName = keyName
-        self.sourceDescription = sourceDescription
-        self.encryptedPEMData = encryptedPEMData
-        self.clearClipboardOnSuccess = clearClipboardOnSuccess
-        self.onImported = onImported
-        self.onCancel = onCancel
-    }
-
-    public func zeroAndClear() {
-        passphrase = ""
-        errorMessage = nil
-        VaultCrypto.zeroMemory(&encryptedPEMData)
-    }
-
-    public func submit() {
-        let entered = passphrase
-        guard !entered.isEmpty else {
-            errorMessage = "请输入私钥口令"
-            return
-        }
-        isSubmitting = true
-        errorMessage = nil
-        let pemCopy = encryptedPEMData
-        let name = keyName
-        let clearClip = clearClipboardOnSuccess
-
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                let saved: ManagedSSHKey = try await Task.detached(priority: .userInitiated) {
-                    var raw = pemCopy
-                    defer { VaultCrypto.zeroMemory(&raw) }
-                    let inspected = try PrivateSSHAgent.shared.inspectPEMData(raw, passphrase: entered)
-                    var payload = inspected.storagePayload
-                    defer { VaultCrypto.zeroMemory(&payload) }
-                    return try MonitorDatabase.shared.storeEncryptedKey(
-                        name: name,
-                        keyType: inspected.keyType,
-                        publicKey: inspected.publicKey,
-                        fingerprintSHA256: inspected.fingerprintSHA256,
-                        pemData: payload
-                    )
-                }.value
-                if clearClip {
-                    NSPasteboard.general.clearContents()
-                }
-                self.isSubmitting = false
-                self.zeroAndClear()
-                self.onImported(saved, clearClip)
-            } catch {
-                self.isSubmitting = false
-                self.passphrase = ""
-                self.errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    public func cancel() {
-        zeroAndClear()
-        onCancel()
-    }
-}
-
-public struct PassphraseImportSheetView: View {
-    @ObservedObject var vm: PassphraseImportSheetViewModel
-
-    public init(vm: PassphraseImportSheetViewModel) {
-        self.vm = vm
-    }
-
-    public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
-                Image(systemName: "key.viewfinder")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.orange)
-                Text("解密并转存受口令保护的私钥")
-                    .font(.system(size: 14.5, weight: .semibold))
-            }
-
-            Text("私钥「\(vm.keyName)」（来源：\(vm.sourceDescription)）受口令保护。请输入口令以一次性解密为无口令 PEM 并经 AES-256-GCM 加密存入内置数据库；本操作不会保存口令，也不会修改磁盘上的原始私钥文件。")
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            SecureField("输入私钥口令", text: $vm.passphrase)
-                .textFieldStyle(.roundedBorder)
-                .disabled(vm.isSubmitting)
-                .onSubmit { vm.submit() }
-
-            if let err = vm.errorMessage {
-                Text(err)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            HStack {
-                Spacer()
-                Button("取消") { vm.cancel() }
-                    .disabled(vm.isSubmitting)
-                    .keyboardShortcut(.cancelAction)
-                Button(vm.isSubmitting ? "正在解密入库..." : "解密并加密入库") { vm.submit() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(vm.isSubmitting || vm.passphrase.isEmpty)
-                    .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(18)
     }
 }

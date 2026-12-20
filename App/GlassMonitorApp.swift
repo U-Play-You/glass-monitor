@@ -129,10 +129,7 @@ final class GlassMonitorViewModel: ObservableObject {
 
     func startAfterLaunch() {
         if !MonitorDatabase.shared.hasCompletedInitialSSHConfigBootstrap() {
-            let initialServers = servers
-            let initialSettings = settings
-            if initialServers.isEmpty {
-                // Fresh first launch: scan ~/.ssh/config once and present interactive selection onboarding!
+            if servers.isEmpty {
                 Task { [weak self] in
                     guard let self else { return }
                     let candidates = await Task.detached(priority: .userInitiated) {
@@ -147,21 +144,9 @@ final class GlassMonitorViewModel: ObservableObject {
                     }
                 }
             } else {
-                // Upgrading an existing DB: resolve concrete fields into SQLite + managed ssh_config once.
-                Task { [weak self] in
-                    guard let self else { return }
-                    let report = await Task.detached(priority: .userInitiated) {
-                        await SSHKeyMigrator.bootstrapAndMigrateFromUserSSHConfig(existingServers: initialServers)
-                    }.value
-                    do {
-                        try MonitorDatabase.shared.saveSettingsAndServers(settings: initialSettings, servers: report.servers)
-                        try MonitorDatabase.shared.markInitialSSHConfigBootstrapCompleted()
-                        self.servers = report.servers
-                    } catch {
-                        fputs("[GlassMonitor] Initial ~/.ssh/config bootstrap error: \(error.localizedDescription)\n", stderr)
-                    }
-                    self.refreshNow()
-                }
+                try? MonitorDatabase.shared.markInitialSSHConfigBootstrapCompleted()
+                _ = try? MonitorDatabase.shared.writeManagedSSHConfigFile(for: servers)
+                refreshNow()
             }
         } else {
             _ = try? MonitorDatabase.shared.writeManagedSSHConfigFile(for: servers)
@@ -759,7 +744,7 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
             candidates: candidates,
             existingHostKeys: [],
             isFirstLaunch: true,
-            onConfirm: { [weak self] selectedItems, migrateKeys, importFingerprints, openSettingsAfter in
+            onConfirm: { [weak self] selectedItems, importFingerprints, openSettingsAfter in
                 guard let self else { return }
                 let curSettings = self.vm.settings
                 var ordered = selectedItems.map(\.server)
@@ -771,20 +756,7 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
                 let snapshotList = ordered
                 Task { [weak self] in
                     guard let self else { return }
-                    let finalServers: [ServerConfig]
-                    var newlyImportedKeys = 0
-                    var linkedServers = 0
-                    if migrateKeys {
-                        let report = await Task.detached(priority: .userInitiated) {
-                            await SSHKeyMigrator.migrateKeysForServers(snapshotList)
-                        }.value
-                        finalServers = report.servers
-                        newlyImportedKeys = report.newlyImportedKeys
-                        linkedServers = report.linkedServers
-                    } else {
-                        finalServers = snapshotList
-                    }
-
+                    var finalServers = snapshotList
                     var importedFPs = 0
                     do {
                         try MonitorDatabase.shared.saveSettingsAndServers(settings: curSettings, servers: finalServers)
@@ -800,6 +772,25 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
                         return
                     }
 
+                    var seDeployed = 0
+                    var seFailed = 0
+                    if HardwareSEP384.isAvailable && !finalServers.isEmpty {
+                        self.onboardingVM?.statusText = "正在为 \(finalServers.count) 台主机生成安全隔区 P-384 硬件密钥并部署远端受限公钥..."
+                        let batch = await Task.detached(priority: .userInitiated) {
+                            await SSHKeyProvisioner.provisionHardwareSEKeysBatch(
+                                for: finalServers,
+                                allServers: finalServers,
+                                settings: curSettings
+                            )
+                        }.value
+                        finalServers = batch.servers
+                        seDeployed = batch.succeededNames.count
+                        seFailed = batch.failedReasons.count
+                        if (try? MonitorDatabase.shared.saveSettingsAndServers(settings: curSettings, servers: finalServers)) != nil {
+                            SSHKeyProvisioner.pruneUnreferencedReplacedKeys(batch.replacedLocalKeyIds)
+                        }
+                    }
+
                     self.onboardingWindow?.close()
                     self.onboardingWindow = nil
                     self.onboardingVM = nil
@@ -807,9 +798,9 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
                     self.vm.applyUpdated(servers: finalServers, settings: curSettings)
                     self.rebuildMenu()
 
-                    if openSettingsAfter {
+                    if openSettingsAfter || seFailed > 0 {
                         self.openSettingsWindow()
-                        self.settingsEditor?.statusMessage = "已导入 \(finalServers.count) 台主机、加密迁移 \(newlyImportedKeys) 把私钥（关联 \(linkedServers) 台）、导入 \(importedFPs) 条 RSA 指纹"
+                        self.settingsEditor?.statusMessage = "已导入 \(finalServers.count) 台主机、自动部署 \(seDeployed) 台 SE 受限密钥（\(seFailed) 台待重试）、导入 \(importedFPs) 条 RSA 指纹"
                     }
                 }
             },
@@ -826,16 +817,16 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
         self.onboardingVM = obVM
 
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 580, height: 540),
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 560),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        win.title = "Glass Monitor · 首次启动引导"
+        win.title = "Glass Monitor（安全隔区版）· 首次启动引导"
         win.titlebarAppearsTransparent = true
         win.isOpaque = false
         win.backgroundColor = .clear
-        win.minSize = NSSize(width: 560, height: 500)
+        win.minSize = NSSize(width: 580, height: 520)
         win.center()
         win.isReleasedWhenClosed = false
         win.delegate = self
@@ -1024,36 +1015,23 @@ enum GlassMonitorLifecycle {
     }
 }
 
+@_silgen_name("ptrace")
+private func gm_sys_ptrace(_ request: CInt, _ pid: pid_t, _ addr: UnsafeMutableRawPointer?, _ data: CInt) -> CInt
+
 @main
 enum GlassMonitorMain {
-    static func main() {
-        if CommandLine.arguments.contains("--migrate-keys") {
-            SecureFS.acquireInstanceRuntimeLock()
-            GlassMonitorLifecycle.installSignalHandlers()
-            let sem = DispatchSemaphore(value: 0)
-            var exitCode: Int32 = 0
-            Task.detached {
-                let settings = MonitorDatabase.shared.loadSettings()
-                let servers = MonitorDatabase.shared.loadServers()
-                let report = await SSHKeyMigrator.bootstrapAndMigrateFromUserSSHConfig(existingServers: servers)
-                do {
-                    try MonitorDatabase.shared.saveSettingsAndServers(settings: settings, servers: report.servers)
-                    try MonitorDatabase.shared.markInitialSSHConfigBootstrapCompleted()
-                    print("MIGRATED_KEYS=\(report.newlyImportedKeys) LINKED_SERVERS=\(report.linkedServers) SKIPPED=\(report.skippedReasons.count)")
-                    for s in report.skippedReasons {
-                        fputs("SKIPPED: \(s)\n", stderr)
-                    }
-                } catch {
-                    fputs("MIGRATION_SAVE_ERROR: \(error.localizedDescription)\n", stderr)
-                    exitCode = 1
-                }
-                sem.signal()
-            }
-            sem.wait()
-            GlassMonitorLifecycle.performCleanupOnce()
-            exit(exitCode)
-        }
+    private static func hardenProcessRuntime() {
+        Darwin.signal(SIGPIPE, SIG_IGN)
+        var zeroCore = rlimit(rlim_cur: 0, rlim_max: 0)
+        _ = setrlimit(RLIMIT_CORE, &zeroCore)
+        #if !DEBUG
+        let ptDenyAttach: CInt = 31 // PT_DENY_ATTACH
+        _ = gm_sys_ptrace(ptDenyAttach, 0, nil, 0)
+        #endif
+    }
 
+    static func main() {
+        hardenProcessRuntime()
         guard SecureFS.acquireSingleAppInstanceLock() else {
             exit(0)
         }

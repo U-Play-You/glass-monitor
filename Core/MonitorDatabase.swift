@@ -33,7 +33,7 @@ public enum MonitorDBError: Error, LocalizedError {
 public final class MonitorDatabase: @unchecked Sendable {
     public static let shared = MonitorDatabase()
 
-    private static let currentSchemaVersion: Int32 = 4
+    private static let currentSchemaVersion: Int32 = 5
     private let lock = NSLock()
     private var db: OpaquePointer?
     public private(set) var initError: String?
@@ -119,6 +119,9 @@ public final class MonitorDatabase: @unchecked Sendable {
                 if existingVersion < 4 {
                     try migrateToV4On(handle)
                 }
+                if existingVersion < 5 {
+                    try migrateToV5On(handle)
+                }
                 try execOn(handle, "PRAGMA user_version = \(Self.currentSchemaVersion);")
             }
 
@@ -142,6 +145,7 @@ public final class MonitorDatabase: @unchecked Sendable {
             public_key TEXT NOT NULL,
             fingerprint_sha256 TEXT NOT NULL,
             encrypted_pem BLOB NOT NULL,
+            is_hardware_se INTEGER NOT NULL DEFAULT 1,
             created_at REAL NOT NULL
         );
 
@@ -255,6 +259,17 @@ public final class MonitorDatabase: @unchecked Sendable {
         }
     }
 
+    private func migrateToV5On(_ handle: OpaquePointer) throws {
+        let keyCols = try tableColumnsOn(handle, table: "ssh_keys")
+        if !keyCols.contains("is_hardware_se") {
+            try execOn(handle, "ALTER TABLE ssh_keys ADD COLUMN is_hardware_se INTEGER NOT NULL DEFAULT 0;")
+        }
+        if querySettingOn(handle, "seZeroPersistDefaultApplied") != "1" {
+            try upsertSettingOn(handle, key: "useControlMaster", value: "0")
+            try upsertSettingOn(handle, key: "seZeroPersistDefaultApplied", value: "1")
+        }
+    }
+
     private func tableColumnsOn(_ handle: OpaquePointer, table: String) throws -> Set<String> {
         var cols: Set<String> = []
         var stmt: OpaquePointer?
@@ -342,7 +357,7 @@ public final class MonitorDatabase: @unchecked Sendable {
             let interval = Int(map["refreshInterval"] ?? "").flatMap(RefreshInterval.init(rawValue:)) ?? .tenMinutes
             let mode = map["trafficMode"].flatMap(TrafficMode.init(rawValue:)) ?? .egressOnly
             let timeout = Int(map["sshTimeoutSeconds"] ?? "") ?? 6
-            let useCtl = (map["useControlMaster"] ?? "1") != "0"
+            let useCtl = (map["useControlMaster"] ?? "0") != "0"
             let strictHK = (map["strictHostKeyChecking"] ?? "1") != "0"
             let isolateCfg = (map["isolateSSHConfig"] ?? "1") != "0"
 
@@ -633,7 +648,8 @@ public final class MonitorDatabase: @unchecked Sendable {
         keyType: String,
         publicKey: String,
         fingerprintSHA256: String,
-        pemData: Data
+        pemData: Data,
+        isHardwareSE: Bool = true
     ) throws -> ManagedSSHKey {
         guard SSHInputValidator.isSafeKeyType(keyType),
               SSHInputValidator.isSafePublicKeyBase64(publicKey),
@@ -651,8 +667,8 @@ public final class MonitorDatabase: @unchecked Sendable {
             let db = try requireDBLocked()
             try inTransactionOn(db) {
                 let sql = """
-                INSERT INTO ssh_keys(id, name, key_type, public_key, fingerprint_sha256, encrypted_pem, created_at)
-                VALUES(?, ?, ?, ?, ?, ?, ?);
+                INSERT INTO ssh_keys(id, name, key_type, public_key, fingerprint_sha256, encrypted_pem, is_hardware_se, created_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?);
                 """
                 var stmt: OpaquePointer?
                 guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -667,7 +683,8 @@ public final class MonitorDatabase: @unchecked Sendable {
                 _ = encrypted.withUnsafeBytes { raw in
                     sqlite3_bind_blob(stmt, 6, raw.baseAddress, Int32(raw.count), SQLITE_TRANSIENT)
                 }
-                sqlite3_bind_double(stmt, 7, now.timeIntervalSince1970)
+                sqlite3_bind_int(stmt, 7, isHardwareSE ? 1 : 0)
+                sqlite3_bind_double(stmt, 8, now.timeIntervalSince1970)
                 guard sqlite3_step(stmt) == SQLITE_DONE else {
                     throw MonitorDBError.sqlFailed(String(cString: sqlite3_errmsg(db)))
                 }
@@ -682,6 +699,7 @@ public final class MonitorDatabase: @unchecked Sendable {
             keyType: keyType,
             publicKey: publicKey,
             fingerprintSHA256: fingerprintSHA256,
+            isHardwareSE: isHardwareSE,
             createdAt: now
         )
     }
@@ -690,7 +708,7 @@ public final class MonitorDatabase: @unchecked Sendable {
         lock.withLock {
             guard let db else { return [] }
             var keys: [ManagedSSHKey] = []
-            let sql = "SELECT id, name, key_type, public_key, fingerprint_sha256, created_at FROM ssh_keys ORDER BY created_at DESC;"
+            let sql = "SELECT id, name, key_type, public_key, fingerprint_sha256, is_hardware_se, created_at FROM ssh_keys ORDER BY created_at DESC;"
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
                 defer { sqlite3_finalize(stmt) }
@@ -708,7 +726,8 @@ public final class MonitorDatabase: @unchecked Sendable {
                         keyType: keyType,
                         publicKey: pub,
                         fingerprintSHA256: recomputedFP,
-                        createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5))
+                        isHardwareSE: sqlite3_column_int(stmt, 5) != 0,
+                        createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 6))
                     ))
                 }
             }

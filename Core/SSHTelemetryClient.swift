@@ -556,8 +556,8 @@ public final class SSHTelemetryClient: @unchecked Sendable {
                 args.append(contentsOf: [
                     "-o", "ControlMaster=auto",
                     "-o", "ControlPath=\(ctlPath)",
-                    "-o", "ControlPersist=15m",
-                    "-o", "ServerAliveInterval=30",
+                    "-o", "ControlPersist=30s",
+                    "-o", "ServerAliveInterval=15",
                     "-o", "ServerAliveCountMax=2",
                 ])
             } catch {
@@ -578,7 +578,6 @@ public final class SSHTelemetryClient: @unchecked Sendable {
                 let loaded = try PrivateSSHAgent.shared.ensureSingleKeyLoaded(keyId: keyId)
                 env["SSH_AUTH_SOCK"] = loaded.socketPath
                 args.append(contentsOf: [
-                    "-o", "IdentityAgent=\(loaded.socketPath)",
                     "-o", "IdentitiesOnly=yes",
                     "-i", loaded.pubSelectorURL.path,
                 ])
@@ -597,8 +596,8 @@ public final class SSHTelemetryClient: @unchecked Sendable {
             args.append(contentsOf: ["-o", "IdentityAgent=none"])
         }
 
-        // Target the sanitized stanza in our app-managed ssh_config (`Host gm-<id>`)
-        args.append(contentsOf: ["--", server.managedHostAlias, "sh -s"])
+        // Target the sanitized stanza in our app-managed ssh_config (`Host gm-<id>`).
+        args.append(contentsOf: ["--", server.managedHostAlias, fastSingleSample ? "sh -s -- fast" : "sh -s"])
 
         let script = buildRemoteScript(networkInterface: server.networkInterface, fastSingleSample: fastSingleSample)
         let output = await BoundedProcessRunner.runAsync(
@@ -629,7 +628,7 @@ public final class SSHTelemetryClient: @unchecked Sendable {
             }
         }
 
-        guard let parsed = parseProbeOutput(output.stdout) else {
+        guard let parsed = parseProbeOutput(output.stdout, preferredInterface: server.networkInterface) else {
             return .failure(SSHError(message: "无法解析远端 /proc 输出（仅支持 Linux 主机）"))
         }
         return .success(parsed)
@@ -717,7 +716,21 @@ public final class SSHTelemetryClient: @unchecked Sendable {
         return (a, b)
     }
 
-    private func parseProbeOutput(_ raw: String) -> ParsedMetrics? {
+    private func parseInterfaceCounters(_ raw: String?, interfaceName: String) -> (UInt64, UInt64)? {
+        guard let raw else { return nil }
+        for entry in raw.split(separator: ",") {
+            let parts = entry.split(separator: ":")
+            guard parts.count == 3 else { continue }
+            if String(parts[0]) == interfaceName,
+               let rx = UInt64(parts[1]),
+               let tx = UInt64(parts[2]) {
+                return (rx, tx)
+            }
+        }
+        return (0, 0)
+    }
+
+    private func parseProbeOutput(_ raw: String, preferredInterface: String? = nil) -> ParsedMetrics? {
         var kv: [String: String] = [:]
         for line in raw.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -731,9 +744,25 @@ public final class SSHTelemetryClient: @unchecked Sendable {
 
         guard let mode = kv["MODE"], mode == "single" || mode == "dual" else { return nil }
         let isSingle = (mode == "single")
+        let cleanPreferredIface: String? = {
+            guard let p = preferredInterface?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !p.isEmpty,
+                  SSHInputValidator.isSafeInterfaceName(p) else {
+                return nil
+            }
+            return p
+        }()
 
-        guard let c2 = parseExactTwoDoubles(kv["C2"]),
-              let n2 = parseExactTwoUInt64(kv["N2"]) else {
+        guard let c2 = parseExactTwoDoubles(kv["C2"]) else {
+            return nil
+        }
+        let n2: (UInt64, UInt64)
+        if let iface = cleanPreferredIface, kv["IF2"] != nil,
+           let perIface2 = parseInterfaceCounters(kv["IF2"], interfaceName: iface) {
+            n2 = perIface2
+        } else if let agg2 = parseExactTwoUInt64(kv["N2"]) {
+            n2 = agg2
+        } else {
             return nil
         }
 
@@ -742,8 +771,16 @@ public final class SSHTelemetryClient: @unchecked Sendable {
         var txBps = 0.0
 
         if !isSingle {
-            guard let c1 = parseExactTwoDoubles(kv["C1"]),
-                  let n1 = parseExactTwoUInt64(kv["N1"]) else {
+            guard let c1 = parseExactTwoDoubles(kv["C1"]) else {
+                return nil
+            }
+            let n1: (UInt64, UInt64)
+            if let iface = cleanPreferredIface, kv["IF1"] != nil,
+               let perIface1 = parseInterfaceCounters(kv["IF1"], interfaceName: iface) {
+                n1 = perIface1
+            } else if let agg1 = parseExactTwoUInt64(kv["N1"]) {
+                n1 = agg1
+            } else {
                 return nil
             }
             let dTot = max(0, c2.0 - c1.0)

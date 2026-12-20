@@ -4,8 +4,20 @@ import Foundation
 import LocalAuthentication
 import Security
 
+public func gmConstantTimeEqual(_ a: Data, _ b: Data) -> Bool {
+    guard a.count == b.count else { return false }
+    if a.isEmpty { return true }
+    return a.withUnsafeBytes { rawA in
+        b.withUnsafeBytes { rawB in
+            guard let baseA = rawA.baseAddress, let baseB = rawB.baseAddress else { return false }
+            return Darwin.timingsafe_bcmp(baseA, baseB, a.count) == 0
+        }
+    }
+}
+
 public enum VaultSecurityError: Error, LocalizedError {
-    case keychainFailure(OSStatus)
+    case secureEnclaveUnavailable
+    case secureEnclaveFailure(String)
     case masterKeyMissing
     case vaultLocked
     case encryptionFailed
@@ -17,10 +29,12 @@ public enum VaultSecurityError: Error, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .keychainFailure(let status):
-            return "macOS 钥匙串错误 (OSStatus \(status))"
+        case .secureEnclaveUnavailable:
+            return "当前设备不支持 Apple Silicon 安全隔区 (Secure Enclave)，请切换至仓库 classic 普通版分支"
+        case .secureEnclaveFailure(let msg):
+            return "安全隔区 (Secure Enclave) 硬件密钥操作失败：\(msg)"
         case .masterKeyMissing:
-            return "macOS 钥匙串中未找到主密钥（已拒绝自动新建，以免破坏历史密文）"
+            return "未找到安全隔区主密钥信封（已拒绝自动新建，以免破坏历史密文）"
         case .vaultLocked:
             return "密钥库已锁定（锁屏/休眠期间禁止解密与加载密钥）"
         case .encryptionFailed:
@@ -40,24 +54,146 @@ public enum VaultSecurityError: Error, LocalizedError {
 }
 
 public enum KeychainBackendMode: String, Sendable {
-    case dataProtection = "Data Protection Keychain"
-    case loginFileKeychain = "Login Keychain (Local Ad-hoc)"
+    case secureEnclavePQ = "Secure Enclave (ML-KEM-1024 + P-256)"
+    case secureEnclaveP256 = "Secure Enclave (P-256)"
 }
 
-/// Manages a 256-bit master key in macOS Keychain, AES-256-GCM field encryption, and HKDF-derived
-/// HMAC-SHA256 integrity keys for host fingerprints.
-/// - Decryption NEVER auto-creates a new master key on `errSecItemNotFound` (prevents silent key mismatch).
-/// - Prefers Data Protection Keychain (`kSecUseDataProtectionKeychain: true`, `ThisDeviceOnly`, non-syncable),
-///   gracefully falling back to non-syncable Login Keychain only on `errSecMissingEntitlement (-34018)` in local ad-hoc builds.
-/// - Supports `clearCachedKey()` on screen lock / sleep so cached keys do not linger unnecessarily.
+/// Hardware Secure Enclave ECDSA P-384 (`unlockedDevice`) non-exportable signing key manager:
+/// - Private keys are generated inside Apple Silicon Secure Enclave (`kSecAttrTokenIDSecureEnclave`, 384-bit)
+///   with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` + `.privateKeyUsage` (no Touch ID prompts while unlocked,
+///   physically locked at chip level when screen locks, and zero private key bytes ever leave the Secure Enclave).
+public enum HardwareSEP384 {
+    public static let payloadPrefix = Data("GM-SE-P384-TOID-V1:".utf8)
+    private static let tokenOIDKey = "toid" as CFString
+
+    public static var isAvailable: Bool {
+        SecureEnclave.isAvailable
+    }
+
+    public static func makeUnlockedDeviceAccessControl() throws -> SecAccessControl {
+        var cfErr: Unmanaged<CFError>?
+        guard let ac = SecAccessControlCreateWithFlags(
+            kCFAllocatorDefault,
+            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            [.privateKeyUsage],
+            &cfErr
+        ) else {
+            let desc = cfErr?.takeRetainedValue().localizedDescription ?? "SecAccessControlCreateWithFlags failed"
+            throw VaultSecurityError.secureEnclaveFailure(desc)
+        }
+        return ac
+    }
+
+    public static func parseTokenOID(from payload: Data) -> Data? {
+        guard payload.count > payloadPrefix.count,
+              payload.prefix(payloadPrefix.count) == payloadPrefix else {
+            return nil
+        }
+        return Data(payload.dropFirst(payloadPrefix.count))
+    }
+
+    public static func generateUnlockedDeviceKey() throws -> (toidPayload: Data, x963PublicKey: Data) {
+        guard isAvailable else {
+            throw VaultSecurityError.secureEnclaveUnavailable
+        }
+        let ac = try makeUnlockedDeviceAccessControl()
+        let attrs: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeySizeInBits: 384,
+            kSecAttrTokenID: kSecAttrTokenIDSecureEnclave,
+            kSecPrivateKeyAttrs: [
+                kSecAttrIsPermanent: false,
+                kSecAttrAccessControl: ac,
+            ],
+        ]
+        var cfErr: Unmanaged<CFError>?
+        guard let secKey = SecKeyCreateRandomKey(attrs as CFDictionary, &cfErr) else {
+            let desc = cfErr?.takeRetainedValue().localizedDescription ?? "SecKeyCreateRandomKey P-384 failed"
+            throw VaultSecurityError.secureEnclaveFailure(desc)
+        }
+        let keyAttrs = try verifyHardwareAttributes(secKey)
+        guard let toid = keyAttrs[tokenOIDKey] as? Data, !toid.isEmpty else {
+            throw VaultSecurityError.secureEnclaveFailure("安全隔区未返回有效 P-384 token OID")
+        }
+        guard let pubRef = SecKeyCopyPublicKey(secKey),
+              let x963 = SecKeyCopyExternalRepresentation(pubRef, &cfErr) as Data?,
+              x963.count == 97 else {
+            let desc = cfErr?.takeRetainedValue().localizedDescription ?? "SecKeyCopyPublicKey P-384 failed"
+            throw VaultSecurityError.secureEnclaveFailure(desc)
+        }
+        let pubCK = try P384.Signing.PublicKey(x963Representation: x963)
+        let challenge = Data("gm-se-p384-selftest".utf8)
+        let rawRS = try signRawRS(data: challenge, toid: toid, expectedX963PublicKey: x963)
+        let sigCK = try P384.Signing.ECDSASignature(rawRepresentation: rawRS)
+        guard pubCK.isValidSignature(sigCK, for: challenge) else {
+            throw VaultSecurityError.secureEnclaveFailure("安全隔区 P-384 自检签名校验未通过")
+        }
+        var payload = Data()
+        payload.reserveCapacity(payloadPrefix.count + toid.count)
+        payload.append(payloadPrefix)
+        payload.append(toid)
+        return (payload, x963)
+    }
+
+    public static func signRawRS(data: Data, toid: Data, expectedX963PublicKey: Data) throws -> Data {
+        guard isAvailable else {
+            throw VaultSecurityError.secureEnclaveUnavailable
+        }
+        let restoreAttrs: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeyClass: kSecAttrKeyClassPrivate,
+            kSecAttrKeySizeInBits: 384,
+            kSecAttrTokenID: kSecAttrTokenIDSecureEnclave,
+            tokenOIDKey: toid,
+        ]
+        var cfErr: Unmanaged<CFError>?
+        guard let secKey = SecKeyCreateWithData(Data() as CFData, restoreAttrs as CFDictionary, &cfErr) else {
+            let desc = cfErr?.takeRetainedValue().localizedDescription ?? "SecKeyCreateWithData P-384 failed"
+            throw VaultSecurityError.secureEnclaveFailure(desc)
+        }
+        _ = try verifyHardwareAttributes(secKey)
+        guard let pubRef = SecKeyCopyPublicKey(secKey),
+              let restoredPub = SecKeyCopyExternalRepresentation(pubRef, &cfErr) as Data?,
+              gmConstantTimeEqual(restoredPub, expectedX963PublicKey) else {
+            throw VaultSecurityError.secureEnclaveFailure("安全隔区恢复公钥与数据库记录不匹配")
+        }
+        guard let derSig = SecKeyCreateSignature(secKey, .ecdsaSignatureMessageX962SHA384, data as CFData, &cfErr) as Data? else {
+            let desc = cfErr?.takeRetainedValue().localizedDescription ?? "SecKeyCreateSignature P-384 failed"
+            throw VaultSecurityError.secureEnclaveFailure(desc)
+        }
+        let parsed = try P384.Signing.ECDSASignature(derRepresentation: derSig)
+        return parsed.rawRepresentation
+    }
+
+    @discardableResult
+    private static func verifyHardwareAttributes(_ secKey: SecKey) throws -> [CFString: Any] {
+        guard let attrs = SecKeyCopyAttributes(secKey) as? [CFString: Any] else {
+            throw VaultSecurityError.secureEnclaveFailure("无法读取 SecKey 属性")
+        }
+        let tokenID = attrs[kSecAttrTokenID] as? String
+        let keyType = attrs[kSecAttrKeyType] as? String
+        let bits = (attrs[kSecAttrKeySizeInBits] as? NSNumber)?.intValue
+        guard tokenID == (kSecAttrTokenIDSecureEnclave as String),
+              keyType == (kSecAttrKeyTypeECSECPrimeRandom as String),
+              bits == 384 else {
+            throw VaultSecurityError.secureEnclaveFailure("拒绝非安全隔区硬件 P-384 密钥")
+        }
+        return attrs
+    }
+}
+
+/// Manages a 256-bit SQLite master key sealed directly by Apple Silicon Secure Enclave (`ML-KEM-1024 + P-256`
+/// on macOS 26+, `P-256` on macOS 14–15, `unlockedDevice`) in `~/Library/Application Support/GlassMonitor/master-key.se`,
+/// providing AES-256-GCM field encryption for SE Token OIDs and HKDF-derived HMAC-SHA256 integrity keys for host fingerprints.
 public final class VaultCrypto: @unchecked Sendable {
     public static let shared = VaultCrypto()
 
     private let lock = NSLock()
-    private let service = "com.uplayyou.glassmonitor.vault"
-    private let account = "master-key-v1"
     private var cachedKey: SymmetricKey?
-    private var activeBackend: KeychainBackendMode = .dataProtection
+    private var activeBackend: KeychainBackendMode = {
+        if #available(macOS 26.0, *) { return .secureEnclavePQ }
+        return .secureEnclaveP256
+    }()
     private var lockedForSession: Bool = false
 
     private init() {}
@@ -163,6 +299,13 @@ public final class VaultCrypto: @unchecked Sendable {
         return digest.prefix(max(4, min(bytes, 32))).map { String(format: "%02x", $0) }.joined()
     }
 
+    private static let seMagicPQ = Data("GMSEPQ01".utf8)
+    private static let seMagicClassical = Data("GMSECL01".utf8)
+
+    private var masterKeyEnvelopeURL: URL {
+        SecureFS.appSupportDirectory.appendingPathComponent("master-key.se")
+    }
+
     private func loadMasterKey(allowCreate: Bool) throws -> SymmetricKey {
         try lock.withLock {
             if lockedForSession {
@@ -171,141 +314,224 @@ public final class VaultCrypto: @unchecked Sendable {
             if let cached = cachedKey {
                 return cached
             }
+            guard SecureEnclave.isAvailable else {
+                throw VaultSecurityError.secureEnclaveUnavailable
+            }
 
-            // 1) Try Data Protection Keychain first
-            let dpResult = readKeychainSecret(useDataProtection: true)
-            switch dpResult {
-            case .found(var secret):
-                defer { Self.zeroMemory(&secret) }
-                let key = SymmetricKey(data: secret)
+            if FileManager.default.fileExists(atPath: masterKeyEnvelopeURL.path) {
+                var (raw, mode) = try unsealMasterKeyFromSEEnvelope(at: masterKeyEnvelopeURL)
+                defer { Self.zeroMemory(&raw) }
+                let key = SymmetricKey(data: raw)
                 cachedKey = key
-                activeBackend = .dataProtection
+                activeBackend = mode
                 return key
-            case .notFound:
-                // Check Login Keychain strictly before ever creating a new key (R-08: fail closed on read error!)
-                let legacyRes = readKeychainSecret(useDataProtection: false)
-                switch legacyRes {
-                case .found(var secret):
-                    defer { Self.zeroMemory(&secret) }
-                    let key = SymmetricKey(data: secret)
-                    cachedKey = key
-                    activeBackend = .loginFileKeychain
-                    return key
-                case .notFound:
-                    guard allowCreate else { throw VaultSecurityError.masterKeyMissing }
-                    return try createAndStoreMasterKeyLocked(preferDataProtection: true)
-                case .missingEntitlement:
-                    throw VaultSecurityError.keychainFailure(errSecMissingEntitlement)
-                case .failure(let status):
-                    throw VaultSecurityError.keychainFailure(status)
-                }
-            case .missingEntitlement:
-                let legacyRes = readKeychainSecret(useDataProtection: false)
-                switch legacyRes {
-                case .found(var secret):
-                    defer { Self.zeroMemory(&secret) }
-                    let key = SymmetricKey(data: secret)
-                    cachedKey = key
-                    activeBackend = .loginFileKeychain
-                    return key
-                case .notFound:
-                    guard allowCreate else { throw VaultSecurityError.masterKeyMissing }
-                    return try createAndStoreMasterKeyLocked(preferDataProtection: false)
-                case .missingEntitlement:
-                    throw VaultSecurityError.keychainFailure(errSecMissingEntitlement)
-                case .failure(let status):
-                    throw VaultSecurityError.keychainFailure(status)
-                }
-            case .failure(let status):
-                throw VaultSecurityError.keychainFailure(status)
             }
-        }
-    }
 
-    private func createAndStoreMasterKeyLocked(preferDataProtection: Bool) throws -> SymmetricKey {
-        let newKey = SymmetricKey(size: .bits256)
-        var raw = newKey.withUnsafeBytes { Data($0) }
-        defer { Self.zeroMemory(&raw) }
-
-        if preferDataProtection {
-            let status = storeKeychainSecret(raw, useDataProtection: true)
-            if status == errSecSuccess {
-                cachedKey = newKey
-                activeBackend = .dataProtection
-                return newKey
-            } else if status == errSecDuplicateItem {
-                if case .found(var existing) = readKeychainSecret(useDataProtection: true) {
-                    defer { Self.zeroMemory(&existing) }
-                    let key = SymmetricKey(data: existing)
-                    cachedKey = key
-                    activeBackend = .dataProtection
-                    return key
-                }
-            } else if status != errSecMissingEntitlement {
-                throw VaultSecurityError.keychainFailure(status)
+            guard allowCreate else {
+                throw VaultSecurityError.masterKeyMissing
             }
-        }
-
-        let fallbackStatus = storeKeychainSecret(raw, useDataProtection: false)
-        if fallbackStatus == errSecSuccess {
+            let newKey = SymmetricKey(size: .bits256)
+            var raw = newKey.withUnsafeBytes { Data($0) }
+            defer { Self.zeroMemory(&raw) }
+            let mode = try sealMasterKeyToSEEnvelope(raw, to: masterKeyEnvelopeURL)
+            var (verified, _) = try unsealMasterKeyFromSEEnvelope(at: masterKeyEnvelopeURL)
+            defer { Self.zeroMemory(&verified) }
+            guard gmConstantTimeEqual(verified, raw) else {
+                try? FileManager.default.removeItem(at: masterKeyEnvelopeURL)
+                throw VaultSecurityError.secureEnclaveFailure("新建安全隔区主密钥回读核验失败")
+            }
             cachedKey = newKey
-            activeBackend = .loginFileKeychain
+            activeBackend = mode
             return newKey
-        } else if fallbackStatus == errSecDuplicateItem {
-            if case .found(var existing) = readKeychainSecret(useDataProtection: false) {
-                defer { Self.zeroMemory(&existing) }
-                let key = SymmetricKey(data: existing)
-                cachedKey = key
-                activeBackend = .loginFileKeychain
-                return key
+        }
+    }
+
+    private func sealMasterKeyToSEEnvelope(_ secret: Data, to url: URL) throws -> KeychainBackendMode {
+        guard secret.count == 32 else {
+            throw VaultSecurityError.encryptionFailed
+        }
+        let ac = try HardwareSEP384.makeUnlockedDeviceAccessControl()
+        try SecureFS.ensurePrivateDirectory(SecureFS.appSupportDirectory, excludeFromBackup: true)
+
+        if #available(macOS 26.0, *) {
+            let kemKey = try SecureEnclave.MLKEM1024.PrivateKey(accessControl: ac)
+            let p256Key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: ac)
+            let kemRes = try kemKey.publicKey.encapsulate()
+            var kemSS = kemRes.sharedSecret.withUnsafeBytes { Data($0) }
+            defer { Self.zeroMemory(&kemSS) }
+
+            let eph = P256.KeyAgreement.PrivateKey()
+            let ephPub = eph.publicKey.x963Representation
+            let ecdh = try eph.sharedSecretFromKeyAgreement(with: p256Key.publicKey)
+            var ecdhSS = ecdh.withUnsafeBytes { Data($0) }
+            defer { Self.zeroMemory(&ecdhSS) }
+
+            var ikm = Data()
+            ikm.append(kemSS)
+            ikm.append(ecdhSS)
+            ikm.append(kemRes.encapsulated)
+            ikm.append(ephPub)
+            defer { Self.zeroMemory(&ikm) }
+
+            let wrapKey = HKDF<SHA384>.deriveKey(
+                inputKeyMaterial: SymmetricKey(data: ikm),
+                salt: Data("glassmonitor-se-pq-wrap-v1".utf8),
+                info: Data("master-key-v1".utf8),
+                outputByteCount: 32
+            )
+            guard let sealed = try AES.GCM.seal(secret, using: wrapKey, authenticating: Self.seMagicPQ).combined else {
+                throw VaultSecurityError.encryptionFailed
             }
+            let blob = Self.packChunks(magic: Self.seMagicPQ, chunks: [
+                kemKey.dataRepresentation,
+                p256Key.dataRepresentation,
+                kemRes.encapsulated,
+                ephPub,
+                sealed,
+            ])
+            try SecureFS.writePrivateFile(blob, to: url, mode: 0o600, excludeFromBackup: true)
+            return .secureEnclavePQ
+        } else {
+            let p256Key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: ac)
+            let eph = P256.KeyAgreement.PrivateKey()
+            let ephPub = eph.publicKey.x963Representation
+            let ecdh = try eph.sharedSecretFromKeyAgreement(with: p256Key.publicKey)
+            var ecdhSS = ecdh.withUnsafeBytes { Data($0) }
+            defer { Self.zeroMemory(&ecdhSS) }
+
+            var ikm = Data()
+            ikm.append(ecdhSS)
+            ikm.append(ephPub)
+            defer { Self.zeroMemory(&ikm) }
+
+            let wrapKey = HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: SymmetricKey(data: ikm),
+                salt: Data("glassmonitor-se-p256-wrap-v1".utf8),
+                info: Data("master-key-v1".utf8),
+                outputByteCount: 32
+            )
+            guard let sealed = try AES.GCM.seal(secret, using: wrapKey, authenticating: Self.seMagicClassical).combined else {
+                throw VaultSecurityError.encryptionFailed
+            }
+            let blob = Self.packChunks(magic: Self.seMagicClassical, chunks: [
+                p256Key.dataRepresentation,
+                ephPub,
+                sealed,
+            ])
+            try SecureFS.writePrivateFile(blob, to: url, mode: 0o600, excludeFromBackup: true)
+            return .secureEnclaveP256
         }
-        throw VaultSecurityError.keychainFailure(fallbackStatus)
     }
 
-    private enum KeychainReadOutcome {
-        case found(Data)
-        case notFound
-        case missingEntitlement
-        case failure(OSStatus)
+    private func unsealMasterKeyFromSEEnvelope(at url: URL) throws -> (Data, KeychainBackendMode) {
+        try SecureFS.protectExistingRegularFile(url, mode: 0o600, excludeFromBackup: true)
+        let data = try Data(contentsOf: url)
+        guard data.count >= 16, data.count <= 65_536 else {
+            throw VaultSecurityError.secureEnclaveFailure("安全隔区主密钥信封尺寸异常")
+        }
+        let magic = Data(data.prefix(8))
+        let chunks = try Self.unpackChunks(from: Data(data.dropFirst(8)))
+
+        if magic == Self.seMagicPQ {
+            guard #available(macOS 26.0, *), chunks.count == 5 else {
+                throw VaultSecurityError.secureEnclaveFailure("安全隔区 PQ 主密钥信封格式或系统版本不兼容")
+            }
+            let kemKey = try SecureEnclave.MLKEM1024.PrivateKey(dataRepresentation: chunks[0])
+            let p256Key = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: chunks[1])
+            let kemEnc = chunks[2]
+            let ephPubData = chunks[3]
+            let sealedData = chunks[4]
+
+            let kemSecret = try kemKey.decapsulate(kemEnc)
+            var kemSS = kemSecret.withUnsafeBytes { Data($0) }
+            defer { Self.zeroMemory(&kemSS) }
+
+            let ephPub = try P256.KeyAgreement.PublicKey(x963Representation: ephPubData)
+            let ecdhSecret = try p256Key.sharedSecretFromKeyAgreement(with: ephPub)
+            var ecdhSS = ecdhSecret.withUnsafeBytes { Data($0) }
+            defer { Self.zeroMemory(&ecdhSS) }
+
+            var ikm = Data()
+            ikm.append(kemSS)
+            ikm.append(ecdhSS)
+            ikm.append(kemEnc)
+            ikm.append(ephPubData)
+            defer { Self.zeroMemory(&ikm) }
+
+            let wrapKey = HKDF<SHA384>.deriveKey(
+                inputKeyMaterial: SymmetricKey(data: ikm),
+                salt: Data("glassmonitor-se-pq-wrap-v1".utf8),
+                info: Data("master-key-v1".utf8),
+                outputByteCount: 32
+            )
+            let box = try AES.GCM.SealedBox(combined: sealedData)
+            let secret = try AES.GCM.open(box, using: wrapKey, authenticating: Self.seMagicPQ)
+            guard secret.count == 32 else { throw VaultSecurityError.decryptionFailed }
+            return (secret, .secureEnclavePQ)
+        } else if magic == Self.seMagicClassical {
+            guard chunks.count == 3 else {
+                throw VaultSecurityError.secureEnclaveFailure("安全隔区 P-256 主密钥信封格式损坏")
+            }
+            let p256Key = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: chunks[0])
+            let ephPubData = chunks[1]
+            let sealedData = chunks[2]
+
+            let ephPub = try P256.KeyAgreement.PublicKey(x963Representation: ephPubData)
+            let ecdhSecret = try p256Key.sharedSecretFromKeyAgreement(with: ephPub)
+            var ecdhSS = ecdhSecret.withUnsafeBytes { Data($0) }
+            defer { Self.zeroMemory(&ecdhSS) }
+
+            var ikm = Data()
+            ikm.append(ecdhSS)
+            ikm.append(ephPubData)
+            defer { Self.zeroMemory(&ikm) }
+
+            let wrapKey = HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: SymmetricKey(data: ikm),
+                salt: Data("glassmonitor-se-p256-wrap-v1".utf8),
+                info: Data("master-key-v1".utf8),
+                outputByteCount: 32
+            )
+            let box = try AES.GCM.SealedBox(combined: sealedData)
+            let secret = try AES.GCM.open(box, using: wrapKey, authenticating: Self.seMagicClassical)
+            guard secret.count == 32 else { throw VaultSecurityError.decryptionFailed }
+            return (secret, .secureEnclaveP256)
+        } else {
+            throw VaultSecurityError.secureEnclaveFailure("未知的安全隔区主密钥信封版本")
+        }
     }
 
-    private func readKeychainSecret(useDataProtection: Bool) -> KeychainReadOutcome {
-        var query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrSynchronizable as String: false,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        if useDataProtection {
-            query[kSecUseDataProtectionKeychain as String] = true
+    private static func packChunks(magic: Data, chunks: [Data]) -> Data {
+        var out = Data(magic)
+        for chunk in chunks {
+            var be = UInt32(chunk.count).bigEndian
+            withUnsafeBytes(of: &be) { out.append(contentsOf: $0) }
+            out.append(chunk)
         }
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecItemNotFound { return .notFound }
-        if status == errSecMissingEntitlement { return .missingEntitlement }
-        guard status == errSecSuccess, let data = item as? Data, data.count == 32 else {
-            return .failure(status)
-        }
-        return .found(data)
+        return out
     }
 
-    private func storeKeychainSecret(_ secret: Data, useDataProtection: Bool) -> OSStatus {
-        var attrs: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrLabel as String: "Glass Monitor Encrypted Vault Master Key",
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            kSecAttrSynchronizable as String: false,
-            kSecValueData as String: secret,
-        ]
-        if useDataProtection {
-            attrs[kSecUseDataProtectionKeychain as String] = true
+    private static func unpackChunks(from body: Data) throws -> [Data] {
+        var out: [Data] = []
+        var idx = body.startIndex
+        while idx < body.endIndex {
+            guard body.endIndex - idx >= 4 else {
+                throw VaultSecurityError.secureEnclaveFailure("信封块头截断")
+            }
+            let len = Int(
+                (UInt32(body[idx]) << 24) |
+                (UInt32(body[idx + 1]) << 16) |
+                (UInt32(body[idx + 2]) << 8) |
+                UInt32(body[idx + 3])
+            )
+            idx += 4
+            guard len >= 0, len <= 32_768, body.endIndex - idx >= len else {
+                throw VaultSecurityError.secureEnclaveFailure("信封块长度越界")
+            }
+            out.append(Data(body[idx..<(idx + len)]))
+            idx += len
         }
-        return SecItemAdd(attrs as CFDictionary, nil)
+        return out
     }
 }
 
