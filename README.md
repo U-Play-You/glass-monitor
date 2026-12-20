@@ -12,6 +12,14 @@
 
 ---
 
+> [!NOTE]
+> **分支说明：当前位于 `classic` 普通版分支（直接复制加密保存 `~/.ssh` 既有私钥，不向远端 `authorized_keys` 新增密钥）**
+>
+> - 本仓库默认标准分支为 **[`main`（Apple Silicon 安全隔区版 / Secure Enclave Edition）](https://github.com/U-Play-You/glass-monitor/tree/main)**：在从 `~/.ssh/config` 迁移导入主机时，`main` 分支**不会复制原有私钥**，而是由本机 **Apple Silicon 安全隔区芯片自动生成独立的 P-384 硬件密钥**（私钥物理不可导出），**并在目标服务器的 `~/.ssh/authorized_keys` 中多放一条绑定 `command="~/.ssh/glassmonitor-probe.sh",restrict` 的只读监控公钥**。
+> - **如果你无法接受在服务器的 `~/.ssh/authorized_keys` 中多放一个密钥**（更倾向于直接将 `~/.ssh` 既有私钥复制加密保存在本地数据库、完全不改动远端 `authorized_keys`），或使用 Intel Mac，请继续使用当前 **`classic` 分支**（可直接下载 [`v1.0.0` Classic 发行版](https://github.com/U-Play-You/glass-monitor/releases/tag/v1.0.0) 或切至 `classic` 分支本地执行 `./build.sh --install`）。
+
+---
+
 ## 它是干什么的？
 
 传统的服务器监控方案往往需要在每台机器上安装常驻 Agent、开放额外通信端口，并维护一座暴露在公网上的 Web 主控面板——为了观察基础设施，反而引入了新的运维负担与攻击面。**Glass Monitor** 将节点监控收敛回最朴素、最安全的原语——**受限只读 OpenSSH**：

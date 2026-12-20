@@ -1,21 +1,18 @@
-name: Build & Auto Release
+name: Build Classic Release (Manual)
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
     inputs:
       version:
-        description: "可选：手动指定发布版本号（例如 v1.1.0）；留空则自动递增补丁版本号"
-        required: false
+        description: "指定 Classic 普通版发布标签（例如 v1.0.1-classic）"
+        required: true
         type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-main
+  group: release-classic
   cancel-in-progress: false
 
 jobs:
@@ -67,30 +64,14 @@ jobs:
           BASE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/App-Info.plist)"
           LATEST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
 
-          if [[ -n "${INPUT_VERSION}" ]]; then
-            CLEAN="${INPUT_VERSION#v}"
-            if [[ ! "${CLEAN}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "ERROR: Invalid semantic version '${INPUT_VERSION}' (expected X.Y.Z or vX.Y.Z)" >&2
-              exit 1
-            fi
-            NEXT_VER="v${CLEAN}"
-          elif [[ -z "${LATEST_TAG}" ]]; then
-            NEXT_VER="v${BASE_VER}"
-          else
-            HIGHEST="$(printf '%s\n%s\n' "${BASE_VER}" "${LATEST_TAG#v}" | sort -V | tail -n 1)"
-            if [[ "${HIGHEST}" != "${LATEST_TAG#v}" ]]; then
-              NEXT_VER="v${BASE_VER}"
-            else
-              IFS='.' read -r MAJ MIN PAT <<< "${LATEST_TAG#v}"
-              NEXT_VER="v${MAJ}.${MIN}.$((PAT + 1))"
-            fi
-          fi
-
+          CLEAN="${INPUT_VERSION#v}"
+          NEXT_VER="v${CLEAN}"
+          SHORT_VER="${CLEAN%%-*}"
           echo "skip=false" >> "$GITHUB_OUTPUT"
           echo "version=${NEXT_VER}" >> "$GITHUB_OUTPUT"
-          echo "short_version=${NEXT_VER#v}" >> "$GITHUB_OUTPUT"
+          echo "short_version=${SHORT_VER}" >> "$GITHUB_OUTPUT"
           echo "prev_tag=${LATEST_TAG}" >> "$GITHUB_OUTPUT"
-          echo "Computed release version: ${NEXT_VER} (previous tag: ${LATEST_TAG:-none})"
+          echo "Computed classic release version: ${NEXT_VER}"
 
       - name: Build Glass Monitor.app (Ad-hoc)
         if: steps.meta.outputs.skip != 'true'
@@ -174,9 +155,9 @@ jobs:
 
           if gh release view "${VERSION}" >/dev/null 2>&1; then
             gh release edit "${VERSION}" \
-              --title "Glass Monitor ${VERSION}" \
+              --title "Glass Monitor ${VERSION} (Classic Edition)" \
               --notes-file dist/RELEASE_NOTES.md \
-              --latest
+              --latest=false
             gh release upload "${VERSION}" --clobber \
               "dist/Glass-Monitor-${VERSION}-macos-arm64.dmg" \
               "dist/Glass-Monitor-${VERSION}-macos-arm64.zip" \
@@ -184,9 +165,9 @@ jobs:
           else
             gh release create "${VERSION}" \
               --target "${GITHUB_SHA}" \
-              --title "Glass Monitor ${VERSION}" \
+              --title "Glass Monitor ${VERSION} (Classic Edition)" \
               --notes-file dist/RELEASE_NOTES.md \
-              --latest \
+              --latest=false \
               "dist/Glass-Monitor-${VERSION}-macos-arm64.dmg" \
               "dist/Glass-Monitor-${VERSION}-macos-arm64.zip" \
               "dist/SHA256SUMS.txt"
