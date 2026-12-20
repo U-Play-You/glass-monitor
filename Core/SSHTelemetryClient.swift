@@ -368,60 +368,21 @@ public final class SSHTelemetryClient: @unchecked Sendable {
         let message: String
     }
 
-    private func buildRemoteScript(networkInterface: String?, fastSingleSample: Bool) -> String {
-        let ifaceFilter: String
-        if let iface = networkInterface?.trimmingCharacters(in: .whitespacesAndNewlines),
-           SSHInputValidator.isSafeInterfaceName(iface) {
-            ifaceFilter = "if (iface != \"\(iface)\") next;"
-        } else {
-            ifaceFilter = "if (iface == \"\" || iface == \"lo\" || iface ~ /^(docker|veth|br-|virbr|tun|tap|wg|tailscale|zt|flannel|cni|kube|fwbr|fwpr|fwln|vmbr)/) next;"
-        }
-
-        let sampleBlock: String
-        if fastSingleSample {
-            sampleBlock = """
-            c1=""
-            n1=""
-            c2=$(read_cpu)
-            n2=$(read_net)
-            mode="single"
-            """
-        } else {
-            sampleBlock = """
-            c1=$(read_cpu)
-            n1=$(read_net)
-            sleep 0.25
-            c2=$(read_cpu)
-            n2=$(read_net)
-            mode="dual"
-            """
-        }
-
+    private func buildRemoteScript(fastSingleSample: Bool) -> String {
+        let dualBlock: String = fastSingleSample ? "" : """
+        sleep 0.25 2>/dev/null || sleep 1
+        echo ===GM2===
+        head -n 1 /proc/stat /proc/uptime 2>/dev/null
+        head -n 512 /proc/net/dev /dev/null 2>/dev/null
+        """
         return """
-        read_net() {
-          awk 'NR>2 { sub(/^[ \\t]+/, ""); split($0, a, ":"); iface=a[1]; \(ifaceFilter) sub(/^[ \\t]+/, "", a[2]); split(a[2], b, /[ \\t]+/); rx+=b[1]; tx+=b[9] } END { printf "%.0f %.0f\\n", rx+0, tx+0 }' /proc/net/dev
-        }
-        read_cpu() {
-          awk '/^cpu /{ idle=$5+$6; tot=0; for(i=2;i<=NF;i++) tot+=$i; printf "%.0f %.0f\\n", tot, idle; exit }' /proc/stat
-        }
-        \(sampleBlock)
-        up=$(awk '{print $1}' /proc/uptime)
-        mem=$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} /^MemFree:/{f=$2} END { if(a=="") a=f; printf "%.0f %.0f\\n", t+0, a+0 }' /proc/meminfo)
-        temp=""
-        for d in /sys/class/hwmon/hwmon*; do
-          [ -f "$d/name" ] && [ -f "$d/temp1_input" ] || continue
-          nm=$(cat "$d/name" 2>/dev/null)
-          case "$nm" in
-            k10temp|coretemp|zenpower|x86_pkg_temp|cpu_thermal|soc_thermal)
-              temp=$(cat "$d/temp1_input" 2>/dev/null)
-              [ -n "$temp" ] && break
-              ;;
-          esac
-        done
-        if [ -z "$temp" ] && [ -f /sys/class/thermal/thermal_zone0/temp ]; then
-          temp=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
-        fi
-        printf "MODE=%s\\nC1=%s\\nC2=%s\\nN1=%s\\nN2=%s\\nUP=%s\\nMEM=%s\\nTEMP=%s\\n" "$mode" "$c1" "$c2" "$n1" "$n2" "$up" "$mem" "$temp"
+        PATH=/usr/bin:/bin:/run/current-system/sw/bin:${PATH:-}
+        head -n 1 /proc/stat /proc/uptime 2>/dev/null
+        head -n 512 /proc/net/dev /dev/null 2>/dev/null
+        \(dualBlock)
+        echo ===GM3===
+        head -n 40 /proc/uptime /proc/meminfo /sys/class/hwmon/hwmon*/name /sys/class/hwmon/hwmon*/temp1_input /sys/class/thermal/thermal_zone0/temp 2>/dev/null
+        :
         """
     }
 
@@ -535,7 +496,7 @@ public final class SSHTelemetryClient: @unchecked Sendable {
         // Target the sanitized stanza in our app-managed ssh_config (`Host gm-<id>`).
         args.append(contentsOf: ["--", server.managedHostAlias, fastSingleSample ? "sh -s -- fast" : "sh -s"])
 
-        let script = buildRemoteScript(networkInterface: server.networkInterface, fastSingleSample: fastSingleSample)
+        let script = buildRemoteScript(fastSingleSample: fastSingleSample)
         let output = await BoundedProcessRunner.runAsync(
             executable: "/usr/bin/ssh",
             arguments: args,
@@ -666,7 +627,219 @@ public final class SSHTelemetryClient: @unchecked Sendable {
         return (0, 0)
     }
 
+    private func parseFirstDouble(_ content: String?) -> Double? {
+        guard let tok = content?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\n" || $0 == "\r" })
+            .first,
+              let v = Double(tok), v.isFinite, v >= 0 else {
+            return nil
+        }
+        return v
+    }
+
+    private func parseHeadFiles(_ block: String) -> [String: String] {
+        var files: [String: String] = [:]
+        var currentPath: String? = nil
+        var currentLines: [String] = []
+        for rawLine in block.components(separatedBy: .newlines) {
+            let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
+            if line.hasPrefix("==> ") && line.hasSuffix(" <=="), line.count > 8 {
+                if let path = currentPath {
+                    files[path] = currentLines.joined(separator: "\n")
+                }
+                let start = line.index(line.startIndex, offsetBy: 4)
+                let end = line.index(line.endIndex, offsetBy: -4)
+                currentPath = String(line[start..<end])
+                currentLines.removeAll(keepingCapacity: true)
+            } else if currentPath != nil {
+                currentLines.append(line)
+            }
+        }
+        if let path = currentPath {
+            files[path] = currentLines.joined(separator: "\n")
+        }
+        return files
+    }
+
+    private func parseProcStatCPU(_ content: String?) -> (Double, Double)? {
+        guard let content else { return nil }
+        for line in content.components(separatedBy: .newlines) {
+            guard line.hasPrefix("cpu ") || line.hasPrefix("cpu\t") else { continue }
+            let tokens = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            guard tokens.count >= 5 else { return nil }
+            var total: Double = 0
+            var values: [Double] = []
+            values.reserveCapacity(tokens.count - 1)
+            for tok in tokens.dropFirst() {
+                guard let v = Double(tok), v.isFinite, v >= 0 else { return nil }
+                values.append(v)
+                total += v
+            }
+            let idle = values[3] + (values.count > 4 ? values[4] : 0)
+            return (total, idle)
+        }
+        return nil
+    }
+
+    private func parseProcNetDev(_ content: String?, preferredInterface: String?) -> (UInt64, UInt64)? {
+        guard let content else { return nil }
+        let cleanPreferred: String? = {
+            guard let p = preferredInterface?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !p.isEmpty,
+                  SSHInputValidator.isSafeInterfaceName(p) else { return nil }
+            return p
+        }()
+        let excludedPrefixes = [
+            "docker", "veth", "br-", "virbr", "tun", "tap", "wg", "tailscale",
+            "zt", "flannel", "cni", "kube", "fwbr", "fwpr", "fwln", "vmbr"
+        ]
+        var rxTotal: UInt64 = 0
+        var txTotal: UInt64 = 0
+        for line in content.components(separatedBy: .newlines) {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let iface = line[..<colon].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !iface.isEmpty else { continue }
+            if let target = cleanPreferred {
+                if iface != target { continue }
+            } else if iface == "lo" || excludedPrefixes.contains(where: { iface.hasPrefix($0) }) {
+                continue
+            }
+            let cols = line[line.index(after: colon)...].split(whereSeparator: { $0 == " " || $0 == "\t" })
+            guard cols.count >= 9,
+                  let rx = UInt64(cols[0]),
+                  let tx = UInt64(cols[8]) else { continue }
+            rxTotal = rxTotal &+ rx
+            txTotal = txTotal &+ tx
+        }
+        return (rxTotal, txTotal)
+    }
+
+    private func parseRawProcHeadOutput(_ raw: String, preferredInterface: String?) -> ParsedMetrics? {
+        guard let gm3Range = raw.range(of: "===GM3===") else { return nil }
+        let samplesPart = String(raw[..<gm3Range.lowerBound])
+        let metaPart = String(raw[gm3Range.upperBound...])
+
+        let isSingle: Bool
+        let sec1Files: [String: String]
+        let sec2Files: [String: String]
+        if let gm2Range = samplesPart.range(of: "===GM2===") {
+            isSingle = false
+            sec1Files = parseHeadFiles(String(samplesPart[..<gm2Range.lowerBound]))
+            sec2Files = parseHeadFiles(String(samplesPart[gm2Range.upperBound...]))
+        } else {
+            isSingle = true
+            sec1Files = [:]
+            sec2Files = parseHeadFiles(samplesPart)
+        }
+
+        guard let c2 = parseProcStatCPU(sec2Files["/proc/stat"]),
+              let n2 = parseProcNetDev(sec2Files["/proc/net/dev"], preferredInterface: preferredInterface) else {
+            return nil
+        }
+
+        var cpuPct = 0.0
+        var rxBps = 0.0
+        var txBps = 0.0
+        if !isSingle {
+            guard let c1 = parseProcStatCPU(sec1Files["/proc/stat"]),
+                  let n1 = parseProcNetDev(sec1Files["/proc/net/dev"], preferredInterface: preferredInterface) else {
+                return nil
+            }
+            let dt: Double = {
+                if let u1 = parseFirstDouble(sec1Files["/proc/uptime"]),
+                   let u2 = parseFirstDouble(sec2Files["/proc/uptime"]),
+                   u2 > u1, (u2 - u1) >= 0.05, (u2 - u1) <= 15.0 {
+                    return u2 - u1
+                }
+                return 0.25
+            }()
+            let dTot = max(0, c2.0 - c1.0)
+            let dIdle = max(0, c2.1 - c1.1)
+            cpuPct = dTot > 0 ? min(max((1.0 - dIdle / dTot) * 100.0, 0), 100) : 0
+            rxBps = n2.0 >= n1.0 ? min(Double(n2.0 - n1.0) / dt, 1e12) : 0
+            txBps = n2.1 >= n1.1 ? min(Double(n2.1 - n1.1) / dt, 1e12) : 0
+        }
+
+        let metaFiles = parseHeadFiles(metaPart)
+        let rawUp = parseFirstDouble(metaFiles["/proc/uptime"] ?? sec2Files["/proc/uptime"]) ?? 0
+        let uptimeSec = (rawUp.isFinite && rawUp >= 0 && rawUp < 3.15e9) ? rawUp : 0
+
+        var memPct: Double? = nil
+        if let memContent = metaFiles["/proc/meminfo"] {
+            var memTotal: Double? = nil
+            var memAvail: Double? = nil
+            var memFree: Double? = nil
+            var memBuffers: Double = 0
+            var memCached: Double = 0
+            for line in memContent.components(separatedBy: .newlines) {
+                if line.hasPrefix("MemTotal:") {
+                    memTotal = parseFirstDouble(String(line.dropFirst("MemTotal:".count)))
+                } else if line.hasPrefix("MemAvailable:") {
+                    memAvail = parseFirstDouble(String(line.dropFirst("MemAvailable:".count)))
+                } else if line.hasPrefix("MemFree:") {
+                    memFree = parseFirstDouble(String(line.dropFirst("MemFree:".count)))
+                } else if line.hasPrefix("Buffers:") {
+                    memBuffers = parseFirstDouble(String(line.dropFirst("Buffers:".count))) ?? 0
+                } else if line.hasPrefix("Cached:") {
+                    memCached = parseFirstDouble(String(line.dropFirst("Cached:".count))) ?? 0
+                }
+            }
+            if let tot = memTotal, tot > 0 {
+                let fallbackAvail = memFree.map { min(tot, $0 + memBuffers + memCached) }
+                if let avail = memAvail ?? fallbackAvail {
+                    let used = max(0, tot - avail)
+                    memPct = min(max((used / tot) * 100.0, 0), 100)
+                }
+            }
+        }
+
+        let allowedSensors: Set<String> = [
+            "k10temp", "coretemp", "zenpower", "x86_pkg_temp",
+            "cpu_thermal", "soc_thermal", "cpu0_thermal", "bigcore0_thermal", "package_thermal"
+        ]
+        var rawTempVal: Double? = nil
+        let hwmonNameKeys = metaFiles.keys
+            .filter { $0.hasPrefix("/sys/class/hwmon/hwmon") && $0.hasSuffix("/name") }
+            .sorted()
+        for nameKey in hwmonNameKeys {
+            let sensor = (metaFiles[nameKey] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard allowedSensors.contains(sensor) else { continue }
+            let tempKey = String(nameKey.dropLast("/name".count)) + "/temp1_input"
+            if let tv = parseFirstDouble(metaFiles[tempKey]), tv > 0 {
+                rawTempVal = tv
+                break
+            }
+        }
+        if rawTempVal == nil,
+           let tv = parseFirstDouble(metaFiles["/sys/class/thermal/thermal_zone0/temp"]), tv > 0 {
+            rawTempVal = tv
+        }
+        var tempC: Double? = nil
+        if let rt = rawTempVal {
+            let c = rt > 200 ? (rt / 1000.0) : rt
+            if c >= 5.0 && c <= 125.0 { tempC = c }
+        }
+
+        return ParsedMetrics(
+            isSingleSample: isSingle,
+            cpuPercent: cpuPct,
+            cpuTotal2: c2.0,
+            cpuIdle2: c2.1,
+            memPercent: memPct,
+            rxBytesPerSec: rxBps,
+            txBytesPerSec: txBps,
+            rxBytesTotal: n2.0,
+            txBytesTotal: n2.1,
+            uptimeSeconds: uptimeSec,
+            tempCelsius: tempC
+        )
+    }
+
     private func parseProbeOutput(_ raw: String, preferredInterface: String? = nil) -> ParsedMetrics? {
+        if raw.contains("===GM3===") || raw.contains("==> /proc/stat <==") {
+            return parseRawProcHeadOutput(raw, preferredInterface: preferredInterface)
+        }
         var kv: [String: String] = [:]
         for line in raw.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)

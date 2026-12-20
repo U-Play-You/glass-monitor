@@ -1224,13 +1224,13 @@ public final class PrivateSSHAgent: @unchecked Sendable {
     }
 }
 
-// MARK: - Hardware Secure Enclave + Remote `command="...",restrict` Auto-Provisioner
+// MARK: - Hardware Secure Enclave + Zero-Script Inline `command="...",restrict` Auto-Provisioner
 
 public struct ProvisionedServerResult: Sendable {
     public let server: ServerConfig
     public let key: ManagedSSHKey
     public let replacedLocalKeyId: String?
-    public let remoteProbePath: String
+    public let remoteAuthorizedKeysPath: String
     public let probeSummary: String
 }
 
@@ -1242,79 +1242,13 @@ public struct SSHSEProvisionBatchReport: Sendable {
 }
 
 public enum SSHKeyProvisioner {
-    public static func restrictedAuthorizedKeysLine(
-        for key: ManagedSSHKey,
-        probeScriptPath: String = "$HOME/.ssh/glassmonitor-probe.sh"
-    ) -> String {
-        "command=\"\(probeScriptPath)\",restrict \(key.keyType) \(key.publicKey) glassmonitor-se"
-    }
+    /// Zero-script inline POSIX `/bin/sh` read-only Linux `/proc` telemetry command enforced via OpenSSH `command="...",restrict`.
+    /// Creates zero `.sh` files on the remote server and contains zero double-quotes or backslash escapes.
+    public static let inlineRestrictedCommand: String =
+        "/bin/sh -c 'PATH=/usr/bin:/bin:/run/current-system/sw/bin:${PATH:-}; head -n 1 /proc/stat /proc/uptime 2>/dev/null; head -n 512 /proc/net/dev /dev/null 2>/dev/null; case ${SSH_ORIGINAL_COMMAND:-} in *fast*) ;; *) sleep 0.25 2>/dev/null || sleep 1; echo ===GM2===; head -n 1 /proc/stat /proc/uptime 2>/dev/null; head -n 512 /proc/net/dev /dev/null 2>/dev/null;; esac; echo ===GM3===; head -n 40 /proc/uptime /proc/meminfo /sys/class/hwmon/hwmon*/name /sys/class/hwmon/hwmon*/temp1_input /sys/class/thermal/thermal_zone0/temp 2>/dev/null; :'"
 
-    /// Static, zero-argument-interpolation POSIX `/bin/sh` read-only Linux `/proc` telemetry probe script
-    /// installed as `~/.ssh/glassmonitor-probe.sh` (`0700`) and enforced via OpenSSH `command="...",restrict`.
-    public static func buildRemoteGuardScript() -> String {
-        #"""
-        #!/bin/sh
-        # Managed by Glass Monitor (Secure Enclave Restricted Read-Only Probe)
-        export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
-        umask 077
-
-        fast=0
-        case "${SSH_ORIGINAL_COMMAND:-}" in
-          "sh -s -- fast"|"probe-fast")
-            fast=1
-            ;;
-          *)
-            fast=0
-            ;;
-        esac
-
-        read_net() {
-          awk 'NR>2 { sub(/^[ \t]+/, ""); split($0, a, ":"); iface=a[1]; if (iface == "" || iface == "lo" || iface ~ /^(docker|veth|br-|virbr|tun|tap|wg|tailscale|zt|flannel|cni|kube|fwbr|fwpr|fwln|vmbr)/) next; sub(/^[ \t]+/, "", a[2]); split(a[2], b, /[ \t]+/); rx+=b[1]; tx+=b[9] } END { printf "%.0f %.0f\n", rx+0, tx+0 }' /proc/net/dev
-        }
-        read_ifaces() {
-          awk 'NR>2 { sub(/^[ \t]+/, ""); split($0, a, ":"); iface=a[1]; if (iface == "" || iface !~ /^[A-Za-z0-9._-]+$/) next; sub(/^[ \t]+/, "", a[2]); split(a[2], b, /[ \t]+/); if (n < 32) { printf "%s%s:%.0f:%.0f", (n>0?",":""), iface, b[1]+0, b[9]+0; n++ } } END { printf "\n" }' /proc/net/dev
-        }
-        read_cpu() {
-          awk '/^cpu /{ idle=$5+$6; tot=0; for(i=2;i<=NF;i++) tot+=$i; printf "%.0f %.0f\n", tot, idle; exit }' /proc/stat
-        }
-
-        if [ "$fast" -eq 1 ]; then
-          c1=""
-          n1=""
-          if1=""
-          c2=$(read_cpu)
-          n2=$(read_net)
-          if2=$(read_ifaces)
-          mode="single"
-        else
-          c1=$(read_cpu)
-          n1=$(read_net)
-          if1=$(read_ifaces)
-          sleep 0.25 2>/dev/null || sleep 1
-          c2=$(read_cpu)
-          n2=$(read_net)
-          if2=$(read_ifaces)
-          mode="dual"
-        fi
-
-        up=$(awk '{print $1}' /proc/uptime)
-        mem=$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} /^MemFree:/{f=$2} END { if(a=="") a=f; printf "%.0f %.0f\n", t+0, a+0 }' /proc/meminfo)
-        temp=""
-        for d in /sys/class/hwmon/hwmon*; do
-          [ -f "$d/name" ] && [ -f "$d/temp1_input" ] || continue
-          nm=$(cat "$d/name" 2>/dev/null)
-          case "$nm" in
-            k10temp|coretemp|zenpower|x86_pkg_temp|cpu_thermal|soc_thermal)
-              temp=$(cat "$d/temp1_input" 2>/dev/null)
-              [ -n "$temp" ] && break
-              ;;
-          esac
-        done
-        if [ -z "$temp" ] && [ -f /sys/class/thermal/thermal_zone0/temp ]; then
-          temp=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
-        fi
-        printf "MODE=%s\nC1=%s\nC2=%s\nN1=%s\nN2=%s\nIF1=%s\nIF2=%s\nUP=%s\nMEM=%s\nTEMP=%s\n" "$mode" "$c1" "$c2" "$n1" "$n2" "$if1" "$if2" "$up" "$mem" "$temp"
-        """#
+    public static func restrictedAuthorizedKeysLine(for key: ManagedSSHKey) -> String {
+        "command=\"\(inlineRestrictedCommand)\",restrict \(key.keyType) \(key.publicKey) glassmonitor-se"
     }
 
     public static func provisionHardwareSEKey(
@@ -1357,11 +1291,10 @@ public enum SSHKeyProvisioner {
             isHardwareSE: true
         )
 
-        let guardScript = buildRemoteGuardScript()
-        let scriptB64 = Data(guardScript.utf8).base64EncodedString()
+        let akLineWithNewline = restrictedAuthorizedKeysLine(for: savedKey) + "\n"
+        let lineB64 = Data(akLineWithNewline.utf8).base64EncodedString()
         let installScript = buildRemoteInstallShell(
-            probeScriptBase64: scriptB64,
-            newKeyType: savedKey.keyType,
+            authorizedKeysLineBase64: lineB64,
             newPubBase64: savedKey.publicKey
         )
 
@@ -1400,10 +1333,11 @@ public enum SSHKeyProvisioner {
             _ = try? SSHKeyMigrator.importKnownHostsFingerprints([userFP])
         }
 
-        // 2) Deploy remote `~/.ssh/glassmonitor-probe.sh` + `command="...",restrict` over user's existing `~/.ssh` login
-        let remoteProbePath: String
+        // 2) Deploy zero-script inline `command="/bin/sh -c 'head ...'",restrict` entry (separated by a blank line)
+        // to remote `~/.ssh/authorized_keys` over user's existing `~/.ssh` login
+        let remoteAKPath: String
         do {
-            remoteProbePath = try await runBootstrapOverUserSSH(
+            remoteAKPath = try await runBootstrapOverUserSSH(
                 server: workingServer,
                 remoteScript: installScript
             )
@@ -1450,7 +1384,7 @@ public enum SSHKeyProvisioner {
             server: candidateServer,
             key: savedKey,
             replacedLocalKeyId: replacedLocalId,
-            remoteProbePath: remoteProbePath,
+            remoteAuthorizedKeysPath: remoteAKPath,
             probeSummary: verifyRes.summary
         )
     }
@@ -1500,14 +1434,12 @@ public enum SSHKeyProvisioner {
     }
 
     static func buildRemoteInstallShell(
-        probeScriptBase64: String,
-        newKeyType: String,
+        authorizedKeysLineBase64: String,
         newPubBase64: String
     ) -> String {
         precondition(
-            SSHInputValidator.isSafeKeyType(newKeyType)
-            && SSHInputValidator.isSafePublicKeyBase64(newPubBase64)
-            && probeScriptBase64.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "+" || $0 == "/" || $0 == "=") }
+            SSHInputValidator.isSafePublicKeyBase64(newPubBase64)
+            && authorizedKeysLineBase64.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "+" || $0 == "/" || $0 == "=") }
         )
         return #"""
         set -eu
@@ -1528,28 +1460,57 @@ public enum SSHKeyProvisioner {
           exit 23
         fi
 
-        PROBE_PATH="$SSH_DIR/glassmonitor-probe.sh"
-        TMP_PROBE="$SSH_DIR/.gm-probe.tmp.$$"
-        printf '%s' '\#(probeScriptBase64)' | base64 -d > "$TMP_PROBE"
-        chmod 700 "$TMP_PROBE"
-        mv -f "$TMP_PROBE" "$PROBE_PATH"
-
         AUTH_KEYS="$SSH_DIR/authorized_keys"
+        REAL_AK=""
         if [ -L "$AUTH_KEYS" ]; then
-          echo "GM_ERR_SYMLINK_AUTH_KEYS" >&2
-          exit 24
+          RESOLVED_AK=$(readlink -f "$AUTH_KEYS" 2>/dev/null || true)
+          case "$RESOLVED_AK" in
+            /etc/pve/priv/authorized_keys)
+              if [ "$(id -u)" != "0" ] || [ ! -f "$RESOLVED_AK" ] || [ -L "$RESOLVED_AK" ]; then
+                echo "GM_ERR_SYMLINK_AUTH_KEYS" >&2
+                exit 24
+              fi
+              REAL_AK="$RESOLVED_AK"
+              ;;
+            "$HOME_DIR"/*)
+              if [ ! -f "$RESOLVED_AK" ] || [ -L "$RESOLVED_AK" ]; then
+                echo "GM_ERR_SYMLINK_AUTH_KEYS" >&2
+                exit 24
+              fi
+              REAL_AK="$RESOLVED_AK"
+              ;;
+            *)
+              echo "GM_ERR_SYMLINK_AUTH_KEYS" >&2
+              exit 24
+              ;;
+          esac
+        else
+          touch "$AUTH_KEYS"
+          chmod 600 "$AUTH_KEYS"
         fi
-        touch "$AUTH_KEYS"
-        chmod 600 "$AUTH_KEYS"
+        SOURCE_AK="${REAL_AK:-$AUTH_KEYS}"
         TMP_AK="$SSH_DIR/.gm-ak.tmp.$$"
         NEW_PUB='\#(newPubBase64)'
-        NEW_LINE="command=\"$PROBE_PATH\",restrict \#(newKeyType) \#(newPubBase64) glassmonitor-se"
 
-        awk -v pub="$NEW_PUB" '!(index($0, pub) > 0 && index($0, "glassmonitor-se") > 0 && index($0, "glassmonitor-probe.sh") > 0) { print $0 }' "$AUTH_KEYS" > "$TMP_AK"
-        printf '%s\n' "$NEW_LINE" >> "$TMP_AK"
+        awk -v pub="$NEW_PUB" '
+          index($0, pub) > 0 && index($0, "glassmonitor-se") > 0 { next }
+          { lines[++n] = $0 }
+          END {
+            while (n > 0 && lines[n] ~ /^[ \t]*$/) n--
+            for (i = 1; i <= n; i++) print lines[i]
+            if (n > 0) print ""
+          }
+        ' "$SOURCE_AK" > "$TMP_AK"
+        printf '%s' '\#(authorizedKeysLineBase64)' | base64 -d >> "$TMP_AK"
         chmod 600 "$TMP_AK"
-        mv -f "$TMP_AK" "$AUTH_KEYS"
-        printf 'GM_PROVISION_OK=%s\n' "$PROBE_PATH"
+        if [ -n "$REAL_AK" ]; then
+          cat "$TMP_AK" > "$REAL_AK"
+          chmod 600 "$REAL_AK" 2>/dev/null || true
+          rm -f "$TMP_AK"
+        else
+          mv -f "$TMP_AK" "$AUTH_KEYS"
+        fi
+        printf 'GM_PROVISION_OK=%s\n' "$SOURCE_AK"
         """#
     }
 
@@ -1558,12 +1519,55 @@ public enum SSHKeyProvisioner {
         return #"""
         set -eu
         umask 077
-        AUTH_KEYS="${HOME:-$(pwd -P)}/.ssh/authorized_keys"
-        if [ -f "$AUTH_KEYS" ] && [ ! -L "$AUTH_KEYS" ]; then
-          TMP_AK="${AUTH_KEYS}.gmretire.$$"
-          awk -v pub='\#(oldSEPubBase64)' '!(index($0, pub) > 0 && index($0, "glassmonitor-se") > 0 && index($0, "glassmonitor-probe.sh") > 0) { print $0 }' "$AUTH_KEYS" > "$TMP_AK"
+        HOME_DIR="${HOME:-$(pwd -P)}"
+        SSH_DIR="$HOME_DIR/.ssh"
+        AUTH_KEYS="$SSH_DIR/authorized_keys"
+        REAL_AK=""
+        if [ -L "$AUTH_KEYS" ]; then
+          RESOLVED_AK=$(readlink -f "$AUTH_KEYS" 2>/dev/null || true)
+          case "$RESOLVED_AK" in
+            /etc/pve/priv/authorized_keys)
+              if [ "$(id -u)" = "0" ] && [ -f "$RESOLVED_AK" ] && [ ! -L "$RESOLVED_AK" ]; then
+                REAL_AK="$RESOLVED_AK"
+              fi
+              ;;
+            "$HOME_DIR"/*)
+              if [ -f "$RESOLVED_AK" ] && [ ! -L "$RESOLVED_AK" ]; then
+                REAL_AK="$RESOLVED_AK"
+              fi
+              ;;
+          esac
+        fi
+        SOURCE_AK="${REAL_AK:-$AUTH_KEYS}"
+        if [ -f "$SOURCE_AK" ] && { [ -n "$REAL_AK" ] || [ ! -L "$AUTH_KEYS" ]; }; then
+          TMP_AK="$SSH_DIR/.gm-retire.tmp.$$"
+          awk -v pub='\#(oldSEPubBase64)' '
+            index($0, pub) > 0 && index($0, "glassmonitor-se") > 0 { next }
+            { lines[++n] = $0 }
+            END {
+              while (n > 0 && lines[n] ~ /^[ \t]*$/) n--
+              prev_blank = 1
+              for (i = 1; i <= n; i++) {
+                is_blank = (lines[i] ~ /^[ \t]*$/)
+                if (is_blank && prev_blank) continue
+                print lines[i]
+                prev_blank = is_blank
+              }
+            }
+          ' "$SOURCE_AK" > "$TMP_AK"
           chmod 600 "$TMP_AK"
-          mv -f "$TMP_AK" "$AUTH_KEYS"
+          if [ -n "$REAL_AK" ]; then
+            cat "$TMP_AK" > "$REAL_AK"
+            chmod 600 "$REAL_AK" 2>/dev/null || true
+            rm -f "$TMP_AK"
+          else
+            mv -f "$TMP_AK" "$AUTH_KEYS"
+          fi
+          if ! grep -q "glassmonitor-probe.sh" "$SOURCE_AK" 2>/dev/null; then
+            if [ -f "$SSH_DIR/glassmonitor-probe.sh" ] && [ ! -L "$SSH_DIR/glassmonitor-probe.sh" ]; then
+              rm -f "$SSH_DIR/glassmonitor-probe.sh"
+            fi
+          fi
         fi
         printf 'GM_RETIRE_OK\n'
         """#

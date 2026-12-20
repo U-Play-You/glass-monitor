@@ -410,10 +410,10 @@ public final class SettingsEditorViewModel: ObservableObject {
                 }.value
                 self.managedKeys = MonitorDatabase.shared.listManagedKeys()
                 self.keyImportName = ""
-                let pubLine = SSHKeyProvisioner.restrictedAuthorizedKeysLine(for: saved)
+                let pubLine = "\n" + SSHKeyProvisioner.restrictedAuthorizedKeysLine(for: saved)
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(pubLine, forType: .string)
-                self.statusMessage = "已生成安全隔区硬件密钥「\(saved.name)」（受限 authorized_keys 条目已复制到剪贴板，\(saved.fingerprintSHA256)）"
+                self.statusMessage = "已生成安全隔区硬件密钥「\(saved.name)」（含前置换行分隔的内联受限 authorized_keys 条目已复制，\(saved.fingerprintSHA256)）"
             } catch {
                 self.statusMessage = error.localizedDescription
             }
@@ -431,17 +431,10 @@ public final class SettingsEditorViewModel: ObservableObject {
     }
 
     public func copyRestrictedPublicKey(_ key: ManagedSSHKey) {
-        let restrictedLine = SSHKeyProvisioner.restrictedAuthorizedKeysLine(for: key)
+        let restrictedLine = "\n" + SSHKeyProvisioner.restrictedAuthorizedKeysLine(for: key)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(restrictedLine, forType: .string)
-        statusMessage = "已复制「\(key.name)」的受限只读 authorized_keys 条目（绑定 ~/.ssh/glassmonitor-probe.sh,restrict）"
-    }
-
-    public func copyRemoteProbeScript() {
-        let script = SSHKeyProvisioner.buildRemoteGuardScript()
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(script, forType: .string)
-        statusMessage = "已复制远端只读探针脚本内容（可手动保存至服务器 ~/.ssh/glassmonitor-probe.sh 并设 chmod 700）"
+        statusMessage = "已复制「\(key.name)」的内联受限只读 authorized_keys 条目（含前置空行分隔，远端零 .sh 脚本落盘）"
     }
 
     public func deleteManagedKey(_ key: ManagedSSHKey) {
@@ -979,7 +972,7 @@ public struct SettingsRootView: View {
                         .disabled(editor.isBusy || !HardwareSEP384.isAvailable)
                         .controlSize(.small)
                         .fixedSize(horizontal: true, vertical: false)
-                        .help(Text(verbatim: "在 Apple Silicon 安全隔区生成独立 P-384 硬件密钥，并向远端 ~/.ssh/authorized_keys 写入一条绑定 ~/.ssh/glassmonitor-probe.sh,restrict 的只读监控公钥（绝不删除原有日常登录公钥）"))
+                        .help(Text(verbatim: "在 Apple Silicon 安全隔区生成独立 P-384 硬件密钥，无需在远端创建任何 .sh 脚本，仅向 ~/.ssh/authorized_keys 已有公钥下方空一行追加内联 command=\"/bin/sh -c 'head ...'\",restrict 只读监控公钥（绝不删除原有日常登录公钥）"))
 
                         Button("扫描 RSA 指纹") { editor.scanFingerprintForSelectedServer() }
                             .disabled(editor.isBusy)
@@ -1130,13 +1123,9 @@ public struct SettingsRootView: View {
                             .disabled(editor.isBusy || !HardwareSEP384.isAvailable)
                             .controlSize(.small)
                             .fixedSize(horizontal: true, vertical: false)
-                        Button("复制只读探针脚本") { editor.copyRemoteProbeScript() }
-                            .disabled(editor.isBusy)
-                            .controlSize(.small)
-                            .fixedSize(horizontal: true, vertical: false)
                     }
 
-                    Text(verbatim: "安全架构：主密钥与每把监控密钥均在 Apple Silicon 安全隔区芯片内生成并永久驻留（物理不可导出），签名通过进程内 LOCAL_PEERPID + 父进程链强校验 Agent 完成（零外部 ssh-agent 子进程，仅允许本应用直接拉起的 /usr/bin/ssh 请求签名）。\n注意：部署安全隔区受限密钥会在目标服务器的 ~/.ssh/authorized_keys 中多放一条绑定 command=\"~/.ssh/glassmonitor-probe.sh\",restrict 的只读监控公钥（绝不删除远端原有的日常登录公钥）。若无法接受在远端 authorized_keys 中多放一个密钥，请使用仓库 classic 普通版分支。")
+                    Text(verbatim: "安全架构：主密钥与每把监控密钥均在 Apple Silicon 安全隔区芯片内生成并永久驻留（物理不可导出），签名通过进程内 LOCAL_PEERPID + 父进程链强校验 Agent 完成（零外部 ssh-agent 子进程，仅允许本应用直接拉起的 /usr/bin/ssh 请求签名）。\n注意：安全隔区版不在服务器上落盘任何 .sh 脚本文件，但需要在目标服务器的 ~/.ssh/authorized_keys 已有公钥下方空一行追加一条内联 command=\"/bin/sh -c 'head ...'\",restrict 的只读监控公钥（绝不删除远端原有的日常登录公钥）。若无法接受向远端 authorized_keys 添加内容，请使用仓库 classic 普通版分支。")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1599,7 +1588,7 @@ public struct OnboardingImportView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 8) {
-                Text(verbatim: "⚠️ 重要提示：安全隔区版会在所选服务器的 ~/.ssh/authorized_keys 中多放一条绑定 command=\"~/.ssh/glassmonitor-probe.sh\",restrict 的只读监控公钥（绝不删除远端原有的登录公钥）。若无法接受在远端 authorized_keys 中多放一个密钥，请改用仓库 classic 普通版分支。")
+                Text(verbatim: "⚠️ 重要提示：安全隔区版虽然安全隔离到位且不在服务器创建任何 .sh 脚本文件，但需要在所选服务器的 ~/.ssh/authorized_keys 已有公钥下方空一行追加一条内联 command=\"/bin/sh -c 'head ...'\",restrict 只读监控公钥（绝不删除远端原有登录公钥）。若不希望向远端 authorized_keys 添加任何内容，请改用仓库 classic 普通版分支。")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
