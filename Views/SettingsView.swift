@@ -237,7 +237,6 @@ public final class SettingsEditorViewModel: ObservableObject {
                     try? await Task.detached(priority: .userInitiated) {
                         try MonitorDatabase.shared.saveSettingsAndServers(settings: currentSettings, servers: toPersist)
                         SSHKeyProvisioner.pruneUnreferencedReplacedKeys(replacedIds)
-                        SSHTelemetryClient.shared.teardownAllControlMasters()
                     }.value
                     self.onApply(finalServers, currentSettings)
                 }
@@ -335,7 +334,6 @@ public final class SettingsEditorViewModel: ObservableObject {
                 try await Task.detached(priority: .userInitiated) {
                     try MonitorDatabase.shared.saveSettingsAndServers(settings: currentSettings, servers: toSave)
                     SSHKeyProvisioner.pruneUnreferencedReplacedKeys(replacedSet)
-                    SSHTelemetryClient.shared.teardownAllControlMasters()
                 }.value
                 self.managedKeys = MonitorDatabase.shared.listManagedKeys()
                 if let fps = try? MonitorDatabase.shared.listVerifiedHostFingerprints() {
@@ -457,9 +455,6 @@ public final class SettingsEditorViewModel: ObservableObject {
             guard let self else { return }
             do {
                 try await Task.detached(priority: .userInitiated) {
-                    defer {
-                        SSHTelemetryClient.shared.teardownAllControlMasters()
-                    }
                     try MonitorDatabase.shared.deleteManagedKey(id: key.id)
                     try PrivateSSHAgent.shared.syncActiveKeys(activeKeyIds: activeAfterDelete)
                 }.value
@@ -467,7 +462,7 @@ public final class SettingsEditorViewModel: ObservableObject {
                     self.servers[i].managedKeyId = nil
                 }
                 self.managedKeys = MonitorDatabase.shared.listManagedKeys()
-                self.statusMessage = "已从加密数据库、进程内 SSH Agent 与复用会话中撤销硬件密钥引用「\(key.name)」"
+                self.statusMessage = "已从加密数据库与进程内 SSH Agent 中撤销硬件密钥引用「\(key.name)」"
             } catch {
                 self.managedKeys = MonitorDatabase.shared.listManagedKeys()
                 self.statusMessage = "撤销密钥失败：\(error.localizedDescription)"
@@ -632,14 +627,13 @@ public final class SettingsEditorViewModel: ObservableObject {
                 let updatedList: [TrustedHostFingerprint] = try await Task.detached(priority: .userInitiated) {
                     try MonitorDatabase.shared.upsertHostFingerprintsBatch(toInsert, expectedTrustRevision: expectedRev)
                     _ = try MonitorDatabase.shared.writeControlledKnownHostsFile()
-                    SSHTelemetryClient.shared.teardownAllControlMasters()
                     return try MonitorDatabase.shared.listVerifiedHostFingerprints()
                 }.value
                 self.fingerprints = updatedList
                 self.scannedDiffs = []
                 self.scannedTrustRevision = nil
                 self.expectedFingerprintInput = ""
-                self.statusMessage = "已原子写入 \(toInsert.count) 条受 HMAC 保护的主机指纹（已失效旧复用连接）"
+                self.statusMessage = "已原子写入 \(toInsert.count) 条受 HMAC 保护的主机指纹"
             } catch {
                 self.statusMessage = "指纹入库失败：\(error.localizedDescription)"
             }
@@ -655,11 +649,10 @@ public final class SettingsEditorViewModel: ObservableObject {
                 let updatedList: [TrustedHostFingerprint] = try await Task.detached(priority: .userInitiated) {
                     try MonitorDatabase.shared.deleteHostFingerprint(id: fp.id)
                     _ = try MonitorDatabase.shared.writeControlledKnownHostsFile()
-                    SSHTelemetryClient.shared.teardownAllControlMasters()
                     return try MonitorDatabase.shared.listVerifiedHostFingerprints()
                 }.value
                 self.fingerprints = updatedList
-                self.statusMessage = "已撤销主机指纹并关闭关联复用连接：\(fp.knownHostsTarget) (\(fp.keyType))"
+                self.statusMessage = "已撤销主机指纹：\(fp.knownHostsTarget) (\(fp.keyType))"
             } catch {
                 self.statusMessage = "撤销指纹失败：\(error.localizedDescription)"
             }
@@ -732,7 +725,6 @@ public final class SettingsEditorViewModel: ObservableObject {
                 try await Task.detached(priority: .userInitiated) {
                     try MonitorDatabase.shared.saveSettingsAndServers(settings: snapshotSettings, servers: cleaned)
                     SSHTelemetryClient.shared.invalidateEndpointCache()
-                    SSHTelemetryClient.shared.teardownAllControlMasters()
                 }.value
                 self.servers = cleaned
                 self.onApply(cleaned, snapshotSettings)
@@ -766,42 +758,50 @@ public struct SettingsRootView: View {
                         Text(tab.title).tag(tab)
                     }
                 }
+                .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(width: 240)
+                .fixedSize()
 
-                Spacer()
+                Spacer(minLength: 12)
 
-                HStack(spacing: 5) {
+                HStack(spacing: 6) {
                     Text("刷新周期")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
                     Picker("", selection: $editor.settings.refreshInterval) {
                         ForEach(RefreshInterval.allCases) { iv in
                             Text(iv.displayName).tag(iv)
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 92)
+                    .fixedSize()
                 }
+                .fixedSize()
 
-                HStack(spacing: 5) {
+                HStack(spacing: 6) {
                     Text("流量计费")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
                     Picker("", selection: $editor.settings.trafficMode) {
                         ForEach(TrafficMode.allCases) { m in
                             Text(m.displayName).tag(m)
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 170)
+                    .fixedSize()
                 }
+                .fixedSize()
 
                 Button("定位数据库") { editor.revealDatabaseInFinder() }
                     .controlSize(.small)
+                    .fixedSize()
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .frame(height: 46)
             .background(Color.primary.opacity(0.03))
 
             Divider()
@@ -817,14 +817,15 @@ public struct SettingsRootView: View {
             Divider()
 
             HStack(spacing: 10) {
-                Toggle("SSH 复用", isOn: $editor.settings.useControlMaster)
-                    .font(.system(size: 11.5))
                 Toggle("严格指纹", isOn: $editor.settings.strictHostKeyChecking)
                     .font(.system(size: 11.5))
-                Label("独立 ssh_config", systemImage: "lock.shield")
+                    .fixedSize(horizontal: true, vertical: false)
+                Label("独立 ssh_config · 短连接零驻留", systemImage: "lock.shield")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                    .help(Text(verbatim: "运行时始终使用数据库生成的私有 ssh_config，不读取 ~/.ssh/config"))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .help(Text(verbatim: "运行时始终使用数据库生成的私有 ssh_config（不读取 ~/.ssh/config），禁用 SSH ControlMaster 持久化复用，后台零 ssh [mux] 进程驻留"))
 
                 Spacer(minLength: 8)
 
@@ -832,16 +833,19 @@ public struct SettingsRootView: View {
                     Text(verbatim: msg)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .frame(maxWidth: 260, alignment: .trailing)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .help(Text(verbatim: msg))
                 }
 
                 Button("保存并立即刷新") { editor.saveAndApply() }
                     .keyboardShortcut("s", modifiers: .command)
                     .buttonStyle(.borderedProminent)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .frame(height: 44)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .sheet(item: $editor.importSheetVM) { sheetVM in
@@ -920,14 +924,16 @@ public struct SettingsRootView: View {
 
                     Button { editor.importFromSSHConfig() } label: {
                         Text(verbatim: "从 ~/.ssh/config 导入主机...")
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
                     }
                     .disabled(editor.isBusy)
                     .controlSize(.small)
-                    .frame(maxWidth: .infinity)
                 }
                 .padding(8)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(width: 215)
+            .frame(minWidth: 215, idealWidth: 215, maxWidth: 215)
 
             Divider()
 
@@ -945,9 +951,13 @@ public struct SettingsRootView: View {
                     HStack(spacing: 8) {
                         Text("主机连接配置")
                             .font(.system(size: 13.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         if hasSEKey {
                             Label("SE 硬件受限密钥", systemImage: "cpu.fill")
                                 .font(.system(size: 10.5, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundStyle(.green)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
@@ -955,26 +965,31 @@ public struct SettingsRootView: View {
                         } else {
                             Label("待部署 SE 密钥", systemImage: "exclamationmark.shield")
                                 .font(.system(size: 10.5, weight: .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundStyle(.orange)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
                                 .background(Capsule().fill(Color.orange.opacity(0.14)))
                         }
-                        Spacer()
+                        Spacer(minLength: 6)
                         Button(hasSEKey ? "轮换 SE 受限密钥" : "部署 SE 受限密钥") {
                             editor.provisionSESelectedServer()
                         }
                         .disabled(editor.isBusy || !HardwareSEP384.isAvailable)
                         .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
                         .help(Text(verbatim: "在 Apple Silicon 安全隔区生成独立 P-384 硬件密钥，并向远端 ~/.ssh/authorized_keys 写入一条绑定 ~/.ssh/glassmonitor-probe.sh,restrict 的只读监控公钥（绝不删除原有日常登录公钥）"))
 
                         Button("扫描 RSA 指纹") { editor.scanFingerprintForSelectedServer() }
                             .disabled(editor.isBusy)
                             .controlSize(.small)
+                            .fixedSize(horizontal: true, vertical: false)
 
                         Button(editor.isBusy ? "处理中..." : "测试 SSH 连接") { editor.testSelectedServer() }
                             .disabled(editor.isBusy)
                             .controlSize(.small)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
 
                     formRow("显示名称（最多 10 个字符）") {
@@ -1105,6 +1120,8 @@ public struct SettingsRootView: View {
                     HStack(spacing: 8) {
                         Text(verbatim: "安全隔区硬件密钥库（\(VaultCrypto.shared.currentBackendMode.rawValue)）")
                             .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Spacer()
                         TextField("可选密钥别名（如 prod-se）", text: $editor.keyImportName)
                             .textFieldStyle(.roundedBorder)
@@ -1112,9 +1129,11 @@ public struct SettingsRootView: View {
                         Button("手动生成 SE 硬件 P-384") { editor.generateDedicatedECDSAP384Key() }
                             .disabled(editor.isBusy || !HardwareSEP384.isAvailable)
                             .controlSize(.small)
+                            .fixedSize(horizontal: true, vertical: false)
                         Button("复制只读探针脚本") { editor.copyRemoteProbeScript() }
                             .disabled(editor.isBusy)
                             .controlSize(.small)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
 
                     Text(verbatim: "安全架构：主密钥与每把监控密钥均在 Apple Silicon 安全隔区芯片内生成并永久驻留（物理不可导出），签名通过进程内 LOCAL_PEERPID + 父进程链强校验 Agent 完成（零外部 ssh-agent 子进程，仅允许本应用直接拉起的 /usr/bin/ssh 请求签名）。\n注意：部署安全隔区受限密钥会在目标服务器的 ~/.ssh/authorized_keys 中多放一条绑定 command=\"~/.ssh/glassmonitor-probe.sh\",restrict 的只读监控公钥（绝不删除远端原有的日常登录公钥）。若无法接受在远端 authorized_keys 中多放一个密钥，请使用仓库 classic 普通版分支。")
@@ -1137,6 +1156,8 @@ public struct SettingsRootView: View {
                                             .font(.system(size: 12, weight: .medium))
                                         Text("SE 硬件芯片 · 私钥不可导出")
                                             .font(.system(size: 9.5, weight: .semibold))
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
                                             .foregroundStyle(.green)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 1)
@@ -1409,14 +1430,20 @@ public final class OnboardingImportViewModel: ObservableObject, Identifiable {
         self.isFirstLaunch = isFirstLaunch
         self.onConfirm = onConfirm
         self.onCancel = onCancel
+        let gitHostingDomains: Set<String> = [
+            "github.com", "ssh.github.com", "gitlab.com", "bitbucket.org", "gitee.com", "codeberg.org"
+        ]
         let mapped: [OnboardingHostItem] = candidates.map { c in
-            let exists = existingHostKeys.contains(c.server.sshHost.lowercased())
+            let aliasLower = c.server.sshHost.lowercased()
+            let hostLower = c.server.effectiveHostname.lowercased()
+            let exists = existingHostKeys.contains(aliasLower)
+            let isGitHost = gitHostingDomains.contains(aliasLower) || gitHostingDomains.contains(hostLower)
             return OnboardingHostItem(
                 server: c.server,
                 detectedKeyName: c.detectedKeyName,
                 detectedFingerprint: c.detectedFingerprint,
                 alreadyExists: exists,
-                selected: !exists
+                selected: !exists && !isGitHost
             )
         }
         self.items = mapped
@@ -1589,25 +1616,30 @@ public struct OnboardingImportView: View {
                         .disabled(vm.isBusy)
                 }
 
-                HStack {
+                HStack(spacing: 8) {
                     if let status = vm.statusText {
                         Text(verbatim: status)
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(Text(verbatim: status))
                     }
-                    Spacer()
+                    Spacer(minLength: 8)
                     Button(vm.isFirstLaunch ? "跳过（稍后手动添加）" : "取消") {
                         vm.cancel()
                     }
                     .disabled(vm.isBusy)
+                    .fixedSize(horizontal: true, vertical: false)
 
                     Button(vm.isBusy ? "正在生成并部署 SE 受限密钥..." : "生成 SE 密钥并加入监控（\(vm.selectedCount) 台）") {
                         vm.confirmSelection()
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(vm.selectedCount == 0 || vm.isBusy || !HardwareSEP384.isAvailable)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
+                .frame(height: 28)
                 .padding(.top, 4)
             }
             .padding(16)

@@ -149,6 +149,6 @@ if [[ "$DO_INSTALL" -eq 1 ]]; then
   if [[ -f "$LAUNCH_AGENT_PLIST" && -f "$ROOT_DIR/Resources/${BUNDLE_ID}.plist" ]]; then
     /bin/cp "$ROOT_DIR/Resources/${BUNDLE_ID}.plist" "$LAUNCH_AGENT_PLIST"
   fi
-  /usr/bin/open "$INSTALL_APP"
-  echo "==> Installed and launched: $INSTALL_APP"
+  /usr/bin/open -a "$INSTALL_APP" --args --background
+  echo "==> Installed and launched in background: $INSTALL_APP"
 fi

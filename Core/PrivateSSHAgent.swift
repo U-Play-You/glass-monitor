@@ -1682,17 +1682,33 @@ public enum SSHKeyMigrator {
 
             var foundKeyPath: String? = nil
             for path in candidateKeys {
-                let canonical = URL(fileURLWithPath: path).standardizedFileURL.path
-                let url = URL(fileURLWithPath: canonical)
-                if FileManager.default.fileExists(atPath: canonical),
-                   let rv = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-                   rv.isRegularFile == true,
-                   rv.isSymbolicLink != true,
-                   let size = rv.fileSize,
-                   size >= 32 && size <= 65_536 {
-                    foundKeyPath = canonical
-                    break
+                let expandedCandidates: [String]
+                if path.contains("*") || path.contains("?") {
+                    var gt = glob_t()
+                    let rc = path.withCString { glob($0, 0, nil, &gt) }
+                    defer { globfree(&gt) }
+                    if rc == 0, let pathv = gt.gl_pathv {
+                        expandedCandidates = (0..<Int(gt.gl_matchc)).compactMap { pathv[$0].map { String(cString: $0) } }
+                    } else {
+                        expandedCandidates = []
+                    }
+                } else {
+                    expandedCandidates = [path]
                 }
+                for candidatePath in expandedCandidates {
+                    let canonical = URL(fileURLWithPath: candidatePath).standardizedFileURL.path
+                    let url = URL(fileURLWithPath: canonical)
+                    if FileManager.default.fileExists(atPath: canonical),
+                       let rv = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+                       rv.isRegularFile == true,
+                       rv.isSymbolicLink != true,
+                       let size = rv.fileSize,
+                       size >= 32 && size <= 65_536 {
+                        foundKeyPath = canonical
+                        break
+                    }
+                }
+                if foundKeyPath != nil { break }
             }
             // Note: we keep `identityFile` unset on the saved ServerConfig so runtime monitoring
             // strictly uses the newly generated Secure Enclave P-384 hardware key!

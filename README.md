@@ -20,6 +20,7 @@
 >   command="/home/<user>/.ssh/glassmonitor-probe.sh",restrict ecdsa-sha2-nistp384 AAAAE2VjZHNh... glassmonitor-se
 >   ```
 > - **如果你无法接受在服务器的 `~/.ssh/authorized_keys` 里面多放一个密钥**（希望直接将本机 `~/.ssh` 既有私钥复制加密保存在本地数据库、完全不改动远端 `authorized_keys`），或者你使用的是无安全隔区的 Intel Mac，**请切换到 [`classic` 普通版分支](https://github.com/U-Play-You/glass-monitor/tree/classic)**（或直接下载 [`v1.0.0` Classic 发行版](https://github.com/U-Play-You/glass-monitor/releases/tag/v1.0.0)）。
+> - **双分支同步维护说明**：**除非涉及安全隔区（Secure Enclave）以及 `~/.ssh` → 安全隔区受限密钥迁移/生成的专属更新，其余所有功能更新、UI 交互改进与问题修复在 `main` 与 `classic` 双分支一律同步更新**，切换至 `classic` 分支不会错过任何通用特性升级。
 
 | 对比维度 | `main` 默认标准分支（安全隔区版） | [`classic` 普通版分支](https://github.com/U-Play-You/glass-monitor/tree/classic) |
 | :--- | :--- | :--- |
@@ -46,7 +47,7 @@
 - **全链路安全隔区硬件加密与进程硬化**：
   - 数据库存储于 `~/Library/Application Support/GlassMonitor/monitor.sqlite`（`O_NOFOLLOW` + `fchmod` `0700` 目录、`0600` 主库与 WAL/SHM 文件、`PRAGMA secure_delete = ON`，自动排除 Time Machine / iCloud 备份）。
   - 256-bit 数据库主密钥由 **Apple Silicon 安全隔区**直接密封于 `master-key.se`（在 **macOS 26+** 上启用 `SecureEnclave.MLKEM1024 + P-256` 后量子混合硬件密钥封装，macOS 14–15 采用 `SecureEnclave.P256`），对硬件密钥 Token OID 执行带 v2 规范化 AAD 的 **AES-256-GCM** 认证加密，并对主机 `ssh-rsa` 指纹表逐行执行 **HKDF-HMAC-SHA256** 防篡改校验。
-  - 默认启用 **Hardened Runtime（`--options runtime`）+ `ptrace(PT_DENY_ATTACH)` + `RLIMIT_CORE = 0`**，阻断同 UID 进程的调试器挂载、`task_for_pid` 内存读取与 `DYLD_INSERT_LIBRARIES` 注入；`SSH_AUTH_SOCK` 仅经子进程环境变量传递（不出现在 `ps` 参数列中），默认关闭 `ControlMaster` 持久化复用连接（0 后台 `ssh [mux]` 驻留），采样结束 **1 秒后自动销毁进程内监听套接字并清零缓存主密钥**。
+  - 默认启用 **Hardened Runtime（`--options runtime`）+ `ptrace(PT_DENY_ATTACH)` + `RLIMIT_CORE = 0`**，阻断同 UID 进程的调试器挂载、`task_for_pid` 内存读取与 `DYLD_INSERT_LIBRARIES` 注入；`SSH_AUTH_SOCK` 仅经子进程环境变量传递（不出现在 `ps` 参数列中），强制禁用 `ControlMaster` 持久化复用连接（0 后台 `ssh [mux]` 驻留），采样结束 **1 秒后自动销毁进程内监听套接字并清零缓存主密钥**。
 - **一键从 `~/.ssh/config` 迁移主机并自动部署受限硬件密钥**：
   - 首次启动引导（或设置页点击「从 `~/.ssh/config` 导入主机...」）时只读扫描一次 `~/.ssh/config` 与 `~/.ssh/known_hosts`（支持递归 `Include` 展开），不读取或复制任何本机软件私钥文件；确认勾选后自动在安全隔区芯片内逐机生成独立 **ECDSA P-384** 硬件密钥，经既有 SSH 登录向远端写入只读探针脚本与受限公钥（保留远端原有日常登录公钥完整不动），随后通过完全隔离的私有 `ssh_config`（强制 `HostKeyAlgorithms rsa-sha2-512,rsa-sha2-256`，禁用 `ForwardAgent` / `PermitLocalCommand` / `KnownHostsCommand`）完成端到端回连验证。
 - **双通道智能测速、月度重置日与多主机配额进度条**：
@@ -89,7 +90,7 @@ GLASS_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./build.sh --
 ### 2. 导入主机与自动部署安全隔区受限密钥
 
 1. **首次启动引导**：首次运行会自动只读扫描一次 `~/.ssh/config` 与 `~/.ssh/known_hosts`，勾选需要监控的服务器后点击「**生成 SE 密钥并加入监控**」，应用将自动在安全隔区芯片内逐机生成 P-384 硬件密钥，向远端 `~/.ssh/authorized_keys` 追加一条绑定 `~/.ssh/glassmonitor-probe.sh,restrict` 的只读公钥并完成独立回连验证。
-2. **日常管理与轮换**：右键桌面浮窗或点击顶部菜单栏机架图标 →「**管理主机与密钥库...**」，可随时新增主机、一键部署或轮换安全隔区受限密钥（轮换时仅替换旧 `glassmonitor-se` 监控条目，绝不触碰你原有的日常登录公钥）、在线扫描核对 **`ssh-rsa`** 主机指纹，以及切换 5 / 10 / 15 / 30 / 60 分钟低频自动刷新周期。
+2. **日常管理与轮换**：在 `/Applications` 或启动台中双击 **Glass Monitor**（或右键桌面浮窗 →「**管理主机与密钥库...**」）即可打开主界面（打开期间常驻程序坞 Dock，按 `Cmd+W` 关闭后自动退回纯桌面浮窗后台态，不占用程序坞与顶部菜单栏），可随时新增主机、一键部署或轮换安全隔区受限密钥（轮换时仅替换旧 `glassmonitor-se` 监控条目，绝不触碰你原有的日常登录公钥）、在线扫描核对 **`ssh-rsa`** 主机指纹，以及切换 5 / 10 / 15 / 30 / 60 分钟低频自动刷新周期。
 
 ---
 
