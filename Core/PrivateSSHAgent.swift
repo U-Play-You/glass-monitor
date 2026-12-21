@@ -1,5 +1,10 @@
+import CryptoKit
 import Darwin
 import Foundation
+import Security
+
+@_silgen_name("proc_pidpath")
+private func gm_agent_proc_pidpath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer?, _ buffersize: UInt32) -> Int32
 
 public enum PrivateSSHAgentError: Error, LocalizedError {
     case agentStartFailed(String)
@@ -11,8 +16,8 @@ public enum PrivateSSHAgentError: Error, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .agentStartFailed(let msg): return "私有 ssh-agent 启动失败：\(msg)"
-        case .agentSyncFailed(let msg): return "私有 ssh-agent 同步/撤销失败：\(msg)"
+        case .agentStartFailed(let msg): return "进程内 SSH 验签服务启动失败：\(msg)"
+        case .agentSyncFailed(let msg): return "进程内 SSH 密钥同步/撤销失败：\(msg)"
         case .keyImportFailed(let msg): return "SSH 私钥导入失败：\(msg)"
         case .passphraseRequired: return "私钥受口令保护，请输入口令以一次性解密并转存至内置加密数据库"
         case .incorrectPassphrase: return "私钥口令不正确，无法解密"
@@ -21,11 +26,8 @@ public enum PrivateSSHAgentError: Error, LocalizedError {
     }
 }
 
-/// Shared bounded subprocess runner with:
-/// - Concurrent stdout/stderr draining & strict byte caps (prevents pipe deadlocks & OOM)
-/// - Race-free Task cancellation (tracks `cancelledBeforeSpawn` + `Process` handle, never kills stale PIDs)
-/// - SIGTERM -> 0.5s -> SIGKILL timeout escalation only while `proc.isRunning`
-/// - Explicit `ioGroup.wait` timeout verification
+// MARK: - Bounded Subprocess Runner
+
 public enum BoundedProcessRunner {
     public struct Output: Sendable {
         public let exitCode: Int32
@@ -101,9 +103,9 @@ public enum BoundedProcessRunner {
     ) async -> Output {
         let box = CancellationBox()
         return await withTaskCancellationHandler {
-            await withCheckedContinuation { cont in
-                DispatchQueue.global(qos: .utility).async {
-                    let res = runInternal(
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let out = runInternal(
                         executable: executable,
                         arguments: arguments,
                         env: env,
@@ -113,7 +115,7 @@ public enum BoundedProcessRunner {
                         maxStderrBytes: maxStderrBytes,
                         cancelBox: box
                     )
-                    cont.resume(returning: res)
+                    continuation.resume(returning: out)
                 }
             }
         } onCancel: {
@@ -136,57 +138,49 @@ public enum BoundedProcessRunner {
         proc.arguments = arguments
         proc.environment = env
 
+        if let box = cancelBox, !box.attach(proc) {
+            return Output(exitCode: 125, stdout: "", stderr: "Cancelled", timedOut: false, ioTruncated: false)
+        }
+        defer { cancelBox?.detach() }
+
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
         proc.standardOutput = stdoutPipe
         proc.standardError = stderrPipe
 
-        var stdinPipe: Pipe? = nil
+        let stdinPipe: Pipe?
         if stdinData != nil {
             let p = Pipe()
             proc.standardInput = p
             stdinPipe = p
         } else {
             proc.standardInput = FileHandle.nullDevice
+            stdinPipe = nil
         }
-
-        if let box = cancelBox, !box.attach(proc) {
-            try? stdoutPipe.fileHandleForReading.close()
-            try? stderrPipe.fileHandleForReading.close()
-            try? stdinPipe?.fileHandleForWriting.close()
-            return Output(exitCode: 130, stdout: "", stderr: "Cancelled", timedOut: false, ioTruncated: false)
-        }
-        defer { cancelBox?.detach() }
 
         do {
             try proc.run()
         } catch {
-            try? stdoutPipe.fileHandleForReading.close()
-            try? stderrPipe.fileHandleForReading.close()
-            try? stdinPipe?.fileHandleForWriting.close()
             return Output(exitCode: 127, stdout: "", stderr: error.localizedDescription, timedOut: false, ioTruncated: false)
         }
 
-        try? stdoutPipe.fileHandleForWriting.close()
-        try? stderrPipe.fileHandleForWriting.close()
-
-        let ioGroup = DispatchGroup()
         let stateLock = NSLock()
         var outBytes = Data()
         var errBytes = Data()
         var didTimeout = false
 
+        let ioGroup = DispatchGroup()
         ioGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            let data = readCapped(stdoutPipe.fileHandleForReading, limit: maxStdoutBytes)
-            stateLock.withLock { outBytes = data }
+            let chunk = readCapped(stdoutPipe.fileHandleForReading, limit: maxStdoutBytes)
+            stateLock.withLock { outBytes = chunk }
             ioGroup.leave()
         }
 
         ioGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            let data = readCapped(stderrPipe.fileHandleForReading, limit: maxStderrBytes)
-            stateLock.withLock { errBytes = data }
+            let chunk = readCapped(stderrPipe.fileHandleForReading, limit: maxStderrBytes)
+            stateLock.withLock { errBytes = chunk }
             ioGroup.leave()
         }
 
@@ -250,6 +244,1227 @@ public enum BoundedProcessRunner {
     }
 }
 
+// MARK: - OpenSSH Binary Wire Codec, ASN.1 DER & Multi-Algorithm Software Identity
+
+private final class OpenSSHWireReader {
+    private let data: Data
+    private var offset: Int
+    private let maxChunk: Int
+
+    init(_ data: Data, maxChunk: Int = 262_144) {
+        self.data = data
+        self.offset = data.startIndex
+        self.maxChunk = maxChunk
+    }
+
+    var remaining: Int { data.endIndex - offset }
+
+    func readUInt8() throws -> UInt8 {
+        guard offset < data.endIndex else { throw PrivateSSHAgentError.keyImportFailed("SSH 二进制流提前结束") }
+        let b = data[offset]
+        offset += 1
+        return b
+    }
+
+    func readBool() throws -> Bool {
+        (try readUInt8()) != 0
+    }
+
+    func readUInt32() throws -> UInt32 {
+        guard remaining >= 4 else { throw PrivateSSHAgentError.keyImportFailed("SSH uint32 字段截断") }
+        let v = (UInt32(data[offset]) << 24)
+            | (UInt32(data[offset + 1]) << 16)
+            | (UInt32(data[offset + 2]) << 8)
+            | UInt32(data[offset + 3])
+        offset += 4
+        return v
+    }
+
+    func readData() throws -> Data {
+        let len = Int(try readUInt32())
+        guard len >= 0, len <= maxChunk, remaining >= len else {
+            throw PrivateSSHAgentError.keyImportFailed("SSH 数据块长度越界 (\(len))")
+        }
+        let slice = Data(data[offset..<(offset + len)])
+        offset += len
+        return slice
+    }
+
+    func readString() throws -> String {
+        let raw = try readData()
+        guard let s = String(data: raw, encoding: .utf8) else {
+            throw PrivateSSHAgentError.keyImportFailed("SSH 字符串非合法 UTF-8")
+        }
+        return s
+    }
+
+    func readPositiveMPInt(maxBytes: Int = 2048) throws -> Data {
+        let len = Int(try readUInt32())
+        guard len > 0, len <= maxBytes + 2, remaining >= len else {
+            throw PrivateSSHAgentError.keyImportFailed("SSH mpint 长度越界")
+        }
+        let raw = Data(data[offset..<(offset + len)])
+        offset += len
+        if let first = raw.first, (first & 0x80) != 0 {
+            throw PrivateSSHAgentError.keyImportFailed("SSH mpint 为负数")
+        }
+        let trimmed = raw.drop(while: { $0 == 0 })
+        guard !trimmed.isEmpty, trimmed.count <= maxBytes else {
+            throw PrivateSSHAgentError.keyImportFailed("SSH mpint 为零或超出位数上限")
+        }
+        return Data(trimmed)
+    }
+}
+
+private struct OpenSSHWireWriter {
+    private(set) var data = Data()
+
+    mutating func appendRaw(_ raw: Data) {
+        data.append(raw)
+    }
+
+    mutating func writeUInt8(_ v: UInt8) {
+        data.append(v)
+    }
+
+    mutating func writeUInt32(_ v: UInt32) {
+        var be = v.bigEndian
+        withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+    }
+
+    mutating func writeData(_ bytes: Data) {
+        writeUInt32(UInt32(bytes.count))
+        data.append(bytes)
+    }
+
+    mutating func writeString(_ str: String) {
+        writeData(Data(str.utf8))
+    }
+
+    mutating func writeMPInt(_ unsignedBE: Data) {
+        guard let firstNonZero = unsignedBE.firstIndex(where: { $0 != 0 }) else {
+            writeData(Data())
+            return
+        }
+        let trimmed = Data(unsignedBE[firstNonZero...])
+        if let hi = trimmed.first, hi >= 0x80 {
+            var out = Data([0x00])
+            out.append(trimmed)
+            writeData(out)
+        } else {
+            writeData(trimmed)
+        }
+    }
+
+    static func framePacket(_ payload: Data) -> Data {
+        var w = OpenSSHWireWriter()
+        w.writeData(payload)
+        return w.data
+    }
+}
+
+private enum SoftwareKeyASN1DER {
+    static func encodeLength(_ len: Int) -> Data {
+        if len < 0x80 { return Data([UInt8(len)]) }
+        var tmp: [UInt8] = []
+        var v = len
+        while v > 0 {
+            tmp.insert(UInt8(v & 0xFF), at: 0)
+            v >>= 8
+        }
+        var out = Data([0x80 | UInt8(tmp.count)])
+        out.append(contentsOf: tmp)
+        return out
+    }
+
+    static func encodeTLV(tag: UInt8, content: Data) -> Data {
+        var out = Data([tag])
+        out.append(encodeLength(content.count))
+        out.append(content)
+        return out
+    }
+
+    static func encodeUnsignedInteger(_ unsignedBE: Data) -> Data {
+        let trimmed = unsignedBE.drop(while: { $0 == 0 })
+        if trimmed.isEmpty {
+            return encodeTLV(tag: 0x02, content: Data([0x00]))
+        }
+        var body = Data()
+        if let hi = trimmed.first, (hi & 0x80) != 0 {
+            body.append(0x00)
+        }
+        body.append(contentsOf: trimmed)
+        return encodeTLV(tag: 0x02, content: body)
+    }
+
+    static func encodeSequence(_ items: [Data]) -> Data {
+        var body = Data()
+        for item in items { body.append(item) }
+        return encodeTLV(tag: 0x30, content: body)
+    }
+
+    struct Cursor {
+        let data: Data
+        var offset: Int
+
+        init(_ data: Data) {
+            self.data = data
+            self.offset = data.startIndex
+        }
+
+        var remaining: Int { data.endIndex - offset }
+
+        mutating func readTLV() throws -> (tag: UInt8, value: Data) {
+            guard remaining >= 2 else {
+                throw PrivateSSHAgentError.keyImportFailed("ASN.1 DER 头部截断")
+            }
+            let tag = data[offset]
+            offset += 1
+            let firstLen = data[offset]
+            offset += 1
+            let length: Int
+            if (firstLen & 0x80) == 0 {
+                length = Int(firstLen)
+            } else {
+                let count = Int(firstLen & 0x7F)
+                guard count >= 1, count <= 4, remaining >= count else {
+                    throw PrivateSSHAgentError.keyImportFailed("ASN.1 DER 长度字段无效")
+                }
+                var acc = 0
+                for _ in 0..<count {
+                    acc = (acc << 8) | Int(data[offset])
+                    offset += 1
+                }
+                length = acc
+            }
+            guard length >= 0, remaining >= length else {
+                throw PrivateSSHAgentError.keyImportFailed("ASN.1 DER 内容截断")
+            }
+            let val = Data(data[offset..<(offset + length)])
+            offset += length
+            return (tag, val)
+        }
+
+        mutating func readUnsignedInteger() throws -> Data {
+            let (tag, val) = try readTLV()
+            guard tag == 0x02, !val.isEmpty else {
+                throw PrivateSSHAgentError.keyImportFailed("ASN.1 DER 缺少预期 INTEGER")
+            }
+            if let hi = val.first, (hi & 0x80) != 0 {
+                throw PrivateSSHAgentError.keyImportFailed("ASN.1 DER 拒绝负数 INTEGER")
+            }
+            let trimmed = val.drop(while: { $0 == 0 })
+            return trimmed.isEmpty ? Data([0x00]) : Data(trimmed)
+        }
+    }
+
+    static func bigUIntMod(_ dividend: Data, modulus divisor: Data) throws -> Data {
+        let modBytes = Array(divisor.drop(while: { $0 == 0 }))
+        guard !modBytes.isEmpty else {
+            throw PrivateSSHAgentError.keyImportFailed("RSA 模数因子为零")
+        }
+        let numBytes = Array(dividend.drop(while: { $0 == 0 }))
+        if numBytes.isEmpty { return Data([0]) }
+
+        var rem = [UInt8](repeating: 0, count: modBytes.count + 1)
+        defer {
+            for i in rem.indices { rem[i] = 0 }
+        }
+
+        func remGreaterOrEqualMod() -> Bool {
+            if rem[0] != 0 { return true }
+            for i in 0..<modBytes.count {
+                let r = rem[i + 1]
+                let m = modBytes[i]
+                if r != m { return r > m }
+            }
+            return true
+        }
+
+        func subtractModFromRem() {
+            var borrow = 0
+            for i in stride(from: modBytes.count - 1, through: 0, by: -1) {
+                let diff = Int(rem[i + 1]) - Int(modBytes[i]) - borrow
+                if diff < 0 {
+                    rem[i + 1] = UInt8((diff + 256) & 0xFF)
+                    borrow = 1
+                } else {
+                    rem[i + 1] = UInt8(diff & 0xFF)
+                    borrow = 0
+                }
+            }
+            rem[0] = UInt8(max(0, Int(rem[0]) - borrow))
+        }
+
+        for byte in numBytes {
+            for bitIdx in stride(from: 7, through: 0, by: -1) {
+                var carry = (byte >> bitIdx) & 1
+                for j in stride(from: rem.count - 1, through: 0, by: -1) {
+                    let nextCarry = (rem[j] >> 7) & 1
+                    rem[j] = (rem[j] << 1) | carry
+                    carry = nextCarry
+                }
+                if remGreaterOrEqualMod() {
+                    subtractModFromRem()
+                }
+            }
+        }
+        let trimmed = rem.drop(while: { $0 == 0 })
+        return trimmed.isEmpty ? Data([0]) : Data(trimmed)
+    }
+
+    static func buildRSAPrivateKeyPKCS1DER(n: Data, e: Data, d: Data, iqmp: Data, p: Data, q: Data) throws -> Data {
+        guard let pLast = p.last, (pLast & 1) == 1,
+              let qLast = q.last, (qLast & 1) == 1 else {
+            throw PrivateSSHAgentError.keyImportFailed("RSA 素数因子 p/q 无效")
+        }
+        var pm1 = p
+        var qm1 = q
+        defer {
+            VaultCrypto.zeroMemory(&pm1)
+            VaultCrypto.zeroMemory(&qm1)
+        }
+        pm1[pm1.count - 1] &= 0xFE
+        qm1[qm1.count - 1] &= 0xFE
+        var dmp1 = try bigUIntMod(d, modulus: pm1)
+        var dmq1 = try bigUIntMod(d, modulus: qm1)
+        defer {
+            VaultCrypto.zeroMemory(&dmp1)
+            VaultCrypto.zeroMemory(&dmq1)
+        }
+        return encodeSequence([
+            encodeUnsignedInteger(Data([0x00])),
+            encodeUnsignedInteger(n),
+            encodeUnsignedInteger(e),
+            encodeUnsignedInteger(d),
+            encodeUnsignedInteger(p),
+            encodeUnsignedInteger(q),
+            encodeUnsignedInteger(dmp1),
+            encodeUnsignedInteger(dmq1),
+            encodeUnsignedInteger(iqmp),
+        ])
+    }
+}
+
+private enum SoftwareSSHKeySigner {
+    case ed25519(Curve25519.Signing.PrivateKey)
+    case p256(P256.Signing.PrivateKey)
+    case p384(P384.Signing.PrivateKey)
+    case p521(P521.Signing.PrivateKey)
+    case rsa(SecKey)
+}
+
+private struct LoadedSSHIdentity: @unchecked Sendable {
+    let keyId: String
+    let keyType: String
+    let publicKeyBlob: Data
+    let publicKeyBase64: String
+    let fingerprintSHA256: String
+    let comment: String
+    let signer: SoftwareSSHKeySigner
+
+    func signSSHAgentBlob(data: Data, flags: UInt32) throws -> Data {
+        switch signer {
+        case .ed25519(let key):
+            let sig = try key.signature(for: data)
+            var outer = OpenSSHWireWriter()
+            outer.writeString("ssh-ed25519")
+            outer.writeData(Data(sig))
+            return outer.data
+
+        case .p256(let key):
+            let raw = try key.signature(for: data).rawRepresentation
+            var inner = OpenSSHWireWriter()
+            inner.writeMPInt(Data(raw.prefix(32)))
+            inner.writeMPInt(Data(raw.suffix(32)))
+            var outer = OpenSSHWireWriter()
+            outer.writeString("ecdsa-sha2-nistp256")
+            outer.writeData(inner.data)
+            return outer.data
+
+        case .p384(let key):
+            let raw = try key.signature(for: data).rawRepresentation
+            var inner = OpenSSHWireWriter()
+            inner.writeMPInt(Data(raw.prefix(48)))
+            inner.writeMPInt(Data(raw.suffix(48)))
+            var outer = OpenSSHWireWriter()
+            outer.writeString("ecdsa-sha2-nistp384")
+            outer.writeData(inner.data)
+            return outer.data
+
+        case .p521(let key):
+            let raw = try key.signature(for: data).rawRepresentation
+            var inner = OpenSSHWireWriter()
+            inner.writeMPInt(Data(raw.prefix(66)))
+            inner.writeMPInt(Data(raw.suffix(66)))
+            var outer = OpenSSHWireWriter()
+            outer.writeString("ecdsa-sha2-nistp521")
+            outer.writeData(inner.data)
+            return outer.data
+
+        case .rsa(let secKey):
+            let alg: SecKeyAlgorithm
+            let sshAlgName: String
+            if (flags & 0x04) != 0 {
+                alg = .rsaSignatureMessagePKCS1v15SHA512
+                sshAlgName = "rsa-sha2-512"
+            } else if (flags & 0x02) != 0 {
+                alg = .rsaSignatureMessagePKCS1v15SHA256
+                sshAlgName = "rsa-sha2-256"
+            } else {
+                alg = .rsaSignatureMessagePKCS1v15SHA1
+                sshAlgName = "ssh-rsa"
+            }
+            var cfErr: Unmanaged<CFError>?
+            guard let sig = SecKeyCreateSignature(secKey, alg, data as CFData, &cfErr) as Data? else {
+                let desc = cfErr?.takeRetainedValue().localizedDescription ?? "RSA 签名失败"
+                throw PrivateSSHAgentError.agentSyncFailed(desc)
+            }
+            var outer = OpenSSHWireWriter()
+            outer.writeString(sshAlgName)
+            outer.writeData(sig)
+            return outer.data
+        }
+    }
+}
+
+private enum OpenSSHSoftwareKeyCodec {
+    static func makeECDSAPublicKeyBlob(curveName: String, x963: Data) -> Data {
+        var w = OpenSSHWireWriter()
+        w.writeString("ecdsa-sha2-\(curveName)")
+        w.writeString(curveName)
+        w.writeData(x963)
+        return w.data
+    }
+
+    static func encodeOpenSSHPrivateKeyP384(_ key: P384.Signing.PrivateKey, comment: String) -> Data {
+        let x963 = key.publicKey.x963Representation
+        var rawScalar = key.rawRepresentation
+        defer { VaultCrypto.zeroMemory(&rawScalar) }
+
+        let pubBlob = makeECDSAPublicKeyBlob(curveName: "nistp384", x963: x963)
+        let checkInt = UInt32.random(in: 0...UInt32.max)
+
+        var priv = OpenSSHWireWriter()
+        priv.writeUInt32(checkInt)
+        priv.writeUInt32(checkInt)
+        priv.writeString("ecdsa-sha2-nistp384")
+        priv.writeString("nistp384")
+        priv.writeData(x963)
+        priv.writeMPInt(rawScalar)
+        priv.writeString(comment)
+        var padByte: UInt8 = 1
+        while (priv.data.count % 8) != 0 {
+            priv.writeUInt8(padByte)
+            padByte &+= 1
+        }
+        var privPayload = priv.data
+        defer { VaultCrypto.zeroMemory(&privPayload) }
+
+        var outer = OpenSSHWireWriter()
+        outer.appendRaw(Data("openssh-key-v1\0".utf8))
+        outer.writeString("none")
+        outer.writeString("none")
+        outer.writeData(Data())
+        outer.writeUInt32(1)
+        outer.writeData(pubBlob)
+        outer.writeData(privPayload)
+        var outerData = outer.data
+        defer { VaultCrypto.zeroMemory(&outerData) }
+
+        let b64 = outerData.base64EncodedString(options: [.lineLength76Characters, .endLineWithLineFeed])
+        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\n" + b64 + "\n-----END OPENSSH PRIVATE KEY-----\n"
+        return Data(pem.utf8)
+    }
+
+    static func loadSoftwareIdentity(
+        keyId: String,
+        comment: String,
+        rawPEM: Data,
+        expectedKeyRecord: ManagedSSHKey? = nil
+    ) throws -> LoadedSSHIdentity {
+        guard rawPEM.count >= 64, rawPEM.count <= 65_536 else {
+            throw PrivateSSHAgentError.keyImportFailed("私钥长度异常（允许 64 B – 64 KiB）")
+        }
+        let parsed = try parsePEMIdentity(keyId: keyId, comment: comment, rawPEM: rawPEM)
+        if let expected = expectedKeyRecord {
+            guard parsed.keyType == expected.keyType,
+                  parsed.publicKeyBase64 == expected.publicKey,
+                  parsed.fingerprintSHA256 == expected.fingerprintSHA256 else {
+                throw PrivateSSHAgentError.agentSyncFailed("解密后的私钥与数据库登记公钥指纹不一致")
+            }
+        }
+        return parsed
+    }
+
+    private static func extractPEMBlock(_ raw: Data) throws -> (label: String, der: Data) {
+        guard let text = String(data: raw, encoding: .utf8) else {
+            throw PrivateSSHAgentError.keyImportFailed("私钥不是合法的 UTF-8 PEM 文本")
+        }
+        if text.contains("Proc-Type: 4,ENCRYPTED")
+            || text.contains("DEK-Info:")
+            || text.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----") {
+            throw PrivateSSHAgentError.passphraseRequired
+        }
+        let lines = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+        var searchFrom = 0
+        var foundBegin: Int? = nil
+        var foundLabel = ""
+        while searchFrom < lines.count {
+            guard let idx = lines[searchFrom...].firstIndex(where: { $0.hasPrefix("-----BEGIN ") && $0.hasSuffix("-----") }) else {
+                break
+            }
+            let lbl = String(lines[idx].dropFirst("-----BEGIN ".count).dropLast("-----".count))
+            if lbl == "EC PARAMETERS" {
+                let paramEnd = "-----END EC PARAMETERS-----"
+                guard let endParamIdx = lines[(idx + 1)...].firstIndex(of: paramEnd) else {
+                    throw PrivateSSHAgentError.keyImportFailed("EC PARAMETERS 块缺少结束标记")
+                }
+                searchFrom = endParamIdx + 1
+                continue
+            }
+            foundBegin = idx
+            foundLabel = lbl
+            break
+        }
+
+        guard let beginIdx = foundBegin, !foundLabel.isEmpty else {
+            throw PrivateSSHAgentError.keyImportFailed("未找到有效的 PEM 私钥起始标记")
+        }
+        let endMarker = "-----END \(foundLabel)-----"
+        guard let endIdx = lines[(beginIdx + 1)...].firstIndex(of: endMarker) else {
+            throw PrivateSSHAgentError.keyImportFailed("PEM 私钥缺少结束标记")
+        }
+        if lines[(endIdx + 1)...].contains(where: { $0.hasPrefix("-----BEGIN ") && $0 != "-----BEGIN EC PARAMETERS-----" }) {
+            throw PrivateSSHAgentError.keyImportFailed("私钥文件必须仅包含单个有效 SSH 私钥")
+        }
+        let bodyLines = lines[(beginIdx + 1)..<endIdx].filter { !$0.isEmpty && !$0.contains(":") }
+        guard let der = Data(base64Encoded: bodyLines.joined()), !der.isEmpty else {
+            throw PrivateSSHAgentError.keyImportFailed("PEM 私钥 Base64 内容无效")
+        }
+        return (foundLabel, der)
+    }
+
+    private static func makeRSASecKey(pkcs1DER: Data) throws -> (secKey: SecKey, pubBlob: Data) {
+        let attrs: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeRSA,
+            kSecAttrKeyClass: kSecAttrKeyClassPrivate,
+        ]
+        var cfErr: Unmanaged<CFError>?
+        guard let secKey = SecKeyCreateWithData(pkcs1DER as CFData, attrs as CFDictionary, &cfErr),
+              let pubSec = SecKeyCopyPublicKey(secKey),
+              let pubDER = SecKeyCopyExternalRepresentation(pubSec, &cfErr) as Data? else {
+            let desc = cfErr?.takeRetainedValue().localizedDescription ?? "无效的 RSA 私钥参数"
+            throw PrivateSSHAgentError.keyImportFailed(desc)
+        }
+        var cur = SoftwareKeyASN1DER.Cursor(pubDER)
+        let (seqTag, seqVal) = try cur.readTLV()
+        guard seqTag == 0x30, cur.remaining == 0 else {
+            throw PrivateSSHAgentError.keyImportFailed("RSAPublicKey DER 结构异常")
+        }
+        var seqCur = SoftwareKeyASN1DER.Cursor(seqVal)
+        let n = try seqCur.readUnsignedInteger()
+        let e = try seqCur.readUnsignedInteger()
+        guard n.count >= 128 else {
+            throw PrivateSSHAgentError.keyImportFailed("拒绝低于 1024 位的弱 RSA 密钥")
+        }
+
+        let probe = Data("gm-rsa-selfcheck".utf8)
+        guard let testSig = SecKeyCreateSignature(secKey, .rsaSignatureMessagePKCS1v15SHA256, probe as CFData, &cfErr),
+              SecKeyVerifySignature(pubSec, .rsaSignatureMessagePKCS1v15SHA256, probe as CFData, testSig, &cfErr) else {
+            throw PrivateSSHAgentError.keyImportFailed("RSA 公私钥配对自检失败")
+        }
+
+        var w = OpenSSHWireWriter()
+        w.writeString("ssh-rsa")
+        w.writeMPInt(e)
+        w.writeMPInt(n)
+        return (secKey, w.data)
+    }
+
+    private static func parseSEC1ECPrivateKey(
+        keyId: String,
+        comment: String,
+        sec1DER: Data,
+        outerAlgParams: Data? = nil
+    ) throws -> LoadedSSHIdentity {
+        var cur = SoftwareKeyASN1DER.Cursor(sec1DER)
+        let (seqTag, seqVal) = try cur.readTLV()
+        guard seqTag == 0x30 else {
+            throw PrivateSSHAgentError.keyImportFailed("EC 私钥 SEC1 SEQUENCE 无效")
+        }
+        var sc = SoftwareKeyASN1DER.Cursor(seqVal)
+        _ = try sc.readUnsignedInteger()
+        var (privTag, rawScalar) = try sc.readTLV()
+        defer { VaultCrypto.zeroMemory(&rawScalar) }
+        guard privTag == 0x04, !rawScalar.isEmpty else {
+            throw PrivateSSHAgentError.keyImportFailed("EC 私钥标量字段缺失")
+        }
+
+        var curveOIDBytes = outerAlgParams ?? Data()
+        var explicitPubX963: Data? = nil
+        while sc.remaining > 0 {
+            let (ctxTag, ctxVal) = try sc.readTLV()
+            if ctxTag == 0xA0 {
+                curveOIDBytes = ctxVal
+            } else if ctxTag == 0xA1 {
+                var bc = SoftwareKeyASN1DER.Cursor(ctxVal)
+                let (bitTag, bitVal) = try bc.readTLV()
+                if bitTag == 0x03, bitVal.count > 2, bitVal.first == 0x00 {
+                    explicitPubX963 = Data(bitVal.dropFirst())
+                }
+            }
+        }
+
+        let oidP256 = Data([0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07])
+        let oidP384 = Data([0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22])
+        let oidP521 = Data([0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x23])
+
+        let curveName: String
+        let scalarLen: Int
+        if curveOIDBytes.range(of: oidP256) != nil {
+            curveName = "nistp256"; scalarLen = 32
+        } else if curveOIDBytes.range(of: oidP384) != nil {
+            curveName = "nistp384"; scalarLen = 48
+        } else if curveOIDBytes.range(of: oidP521) != nil {
+            curveName = "nistp521"; scalarLen = 66
+        } else if explicitPubX963?.count == 65 || (explicitPubX963 == nil && rawScalar.count == 32) {
+            curveName = "nistp256"; scalarLen = 32
+        } else if explicitPubX963?.count == 97 || (explicitPubX963 == nil && rawScalar.count == 48) {
+            curveName = "nistp384"; scalarLen = 48
+        } else if explicitPubX963?.count == 133 || (explicitPubX963 == nil && (rawScalar.count == 66 || rawScalar.count == 65)) {
+            curveName = "nistp521"; scalarLen = 66
+        } else {
+            throw PrivateSSHAgentError.keyImportFailed("不支持的椭圆曲线类型（仅支持 NIST P-256 / P-384 / P-521）")
+        }
+
+        let trimmed = rawScalar.drop(while: { $0 == 0 })
+        guard !trimmed.isEmpty, trimmed.count <= scalarLen else {
+            throw PrivateSSHAgentError.keyImportFailed("EC 私钥标量长度异常")
+        }
+        var fixedScalar = Data(repeating: 0, count: scalarLen - trimmed.count) + Data(trimmed)
+        defer { VaultCrypto.zeroMemory(&fixedScalar) }
+
+        let kt = "ecdsa-sha2-\(curveName)"
+        let x963: Data
+        let signer: SoftwareSSHKeySigner
+        switch scalarLen {
+        case 32:
+            let ck = try P256.Signing.PrivateKey(rawRepresentation: fixedScalar)
+            x963 = ck.publicKey.x963Representation
+            signer = .p256(ck)
+        case 48:
+            let ck = try P384.Signing.PrivateKey(rawRepresentation: fixedScalar)
+            x963 = ck.publicKey.x963Representation
+            signer = .p384(ck)
+        default:
+            let ck = try P521.Signing.PrivateKey(rawRepresentation: fixedScalar)
+            x963 = ck.publicKey.x963Representation
+            signer = .p521(ck)
+        }
+        if let expPub = explicitPubX963, !gmConstantTimeEqual(expPub, x963) {
+            throw PrivateSSHAgentError.keyImportFailed("EC 私钥推导公钥与嵌入公钥不匹配（可能为非 NIST 曲线）")
+        }
+        let pubBlob = makeECDSAPublicKeyBlob(curveName: curveName, x963: x963)
+        return try finalizeIdentity(keyId: keyId, comment: comment, keyType: kt, pubBlob: pubBlob, signer: signer)
+    }
+
+    private static func finalizeIdentity(
+        keyId: String,
+        comment: String,
+        keyType: String,
+        pubBlob: Data,
+        signer: SoftwareSSHKeySigner
+    ) throws -> LoadedSSHIdentity {
+        let pubB64 = pubBlob.base64EncodedString()
+        guard SSHInputValidator.isSafeKeyType(keyType),
+              SSHInputValidator.isSafePublicKeyBase64(pubB64),
+              let fp = VaultCrypto.sshFingerprintSHA256(publicKeyLine: "\(keyType) \(pubB64)") else {
+            throw PrivateSSHAgentError.keyImportFailed("无法计算有效的 SHA256 公钥指纹")
+        }
+        return LoadedSSHIdentity(
+            keyId: keyId,
+            keyType: keyType,
+            publicKeyBlob: pubBlob,
+            publicKeyBase64: pubB64,
+            fingerprintSHA256: fp,
+            comment: comment,
+            signer: signer
+        )
+    }
+
+    private static func parsePEMIdentity(keyId: String, comment: String, rawPEM: Data) throws -> LoadedSSHIdentity {
+        var (label, der) = try extractPEMBlock(rawPEM)
+        defer { VaultCrypto.zeroMemory(&der) }
+
+        if label == "OPENSSH PRIVATE KEY" {
+            let magic = Data("openssh-key-v1\0".utf8)
+            guard der.count > magic.count, der.prefix(magic.count) == magic else {
+                throw PrivateSSHAgentError.keyImportFailed("openssh-key-v1 魔数头无效")
+            }
+            let r = OpenSSHWireReader(Data(der.dropFirst(magic.count)))
+            let cipher = try r.readString()
+            let kdf = try r.readString()
+            _ = try r.readData() // kdfoptions
+            let numKeys = try r.readUInt32()
+            guard numKeys == 1 else {
+                throw PrivateSSHAgentError.keyImportFailed("私钥文件必须仅包含单个有效 SSH 私钥")
+            }
+            let pubBlob = try r.readData()
+            var privBlock = try r.readData()
+            defer { VaultCrypto.zeroMemory(&privBlock) }
+            guard r.remaining == 0 else {
+                throw PrivateSSHAgentError.keyImportFailed("openssh-key-v1 尾部存在多余字节")
+            }
+
+            if cipher != "none" || kdf != "none" {
+                throw PrivateSSHAgentError.passphraseRequired
+            }
+
+            let pr = OpenSSHWireReader(privBlock)
+            let c1 = try pr.readUInt32()
+            let c2 = try pr.readUInt32()
+            guard c1 == c2 else {
+                throw PrivateSSHAgentError.passphraseRequired
+            }
+            let kt = try pr.readString()
+
+            let signer: SoftwareSSHKeySigner
+            let expectedPubBlob: Data
+
+            switch kt {
+            case "ssh-ed25519":
+                let pub = try pr.readData()
+                var priv = try pr.readData()
+                defer { VaultCrypto.zeroMemory(&priv) }
+                guard pub.count == 32, priv.count == 64,
+                      gmConstantTimeEqual(Data(priv.suffix(32)), pub) else {
+                    throw PrivateSSHAgentError.keyImportFailed("Ed25519 私钥结构无效")
+                }
+                let ck = try Curve25519.Signing.PrivateKey(rawRepresentation: priv.prefix(32))
+                guard gmConstantTimeEqual(ck.publicKey.rawRepresentation, pub) else {
+                    throw PrivateSSHAgentError.keyImportFailed("Ed25519 公私钥不匹配")
+                }
+                var w = OpenSSHWireWriter()
+                w.writeString("ssh-ed25519")
+                w.writeData(pub)
+                expectedPubBlob = w.data
+                signer = .ed25519(ck)
+
+            case "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521":
+                let curve = try pr.readString()
+                let q = try pr.readData()
+                var d = try pr.readPositiveMPInt(maxBytes: 72)
+                defer { VaultCrypto.zeroMemory(&d) }
+                let scalarLen: Int
+                switch (kt, curve) {
+                case ("ecdsa-sha2-nistp256", "nistp256"): scalarLen = 32
+                case ("ecdsa-sha2-nistp384", "nistp384"): scalarLen = 48
+                case ("ecdsa-sha2-nistp521", "nistp521"): scalarLen = 66
+                default:
+                    throw PrivateSSHAgentError.keyImportFailed("ECDSA 曲线参数不匹配")
+                }
+                guard d.count <= scalarLen else {
+                    throw PrivateSSHAgentError.keyImportFailed("ECDSA 私钥标量溢出")
+                }
+                var fixedD = Data(repeating: 0, count: scalarLen - d.count) + d
+                defer { VaultCrypto.zeroMemory(&fixedD) }
+
+                let derivedX963: Data
+                switch scalarLen {
+                case 32:
+                    let ck = try P256.Signing.PrivateKey(rawRepresentation: fixedD)
+                    derivedX963 = ck.publicKey.x963Representation
+                    signer = .p256(ck)
+                case 48:
+                    let ck = try P384.Signing.PrivateKey(rawRepresentation: fixedD)
+                    derivedX963 = ck.publicKey.x963Representation
+                    signer = .p384(ck)
+                default:
+                    let ck = try P521.Signing.PrivateKey(rawRepresentation: fixedD)
+                    derivedX963 = ck.publicKey.x963Representation
+                    signer = .p521(ck)
+                }
+                guard gmConstantTimeEqual(derivedX963, q) else {
+                    throw PrivateSSHAgentError.keyImportFailed("ECDSA 公私钥不匹配")
+                }
+                expectedPubBlob = makeECDSAPublicKeyBlob(curveName: curve, x963: q)
+
+            case "ssh-rsa":
+                let n = try pr.readPositiveMPInt(maxBytes: 2048)
+                let e = try pr.readPositiveMPInt(maxBytes: 64)
+                var d = try pr.readPositiveMPInt(maxBytes: 2048)
+                var iqmp = try pr.readPositiveMPInt(maxBytes: 2048)
+                var p = try pr.readPositiveMPInt(maxBytes: 1024)
+                var q = try pr.readPositiveMPInt(maxBytes: 1024)
+                defer {
+                    VaultCrypto.zeroMemory(&d)
+                    VaultCrypto.zeroMemory(&iqmp)
+                    VaultCrypto.zeroMemory(&p)
+                    VaultCrypto.zeroMemory(&q)
+                }
+                var pkcs1 = try SoftwareKeyASN1DER.buildRSAPrivateKeyPKCS1DER(n: n, e: e, d: d, iqmp: iqmp, p: p, q: q)
+                defer { VaultCrypto.zeroMemory(&pkcs1) }
+                let (secKey, builtPub) = try makeRSASecKey(pkcs1DER: pkcs1)
+                expectedPubBlob = builtPub
+                signer = .rsa(secKey)
+
+            default:
+                throw PrivateSSHAgentError.keyImportFailed("不支持的 SSH 密钥类型：\(kt)（支持 Ed25519、ECDSA P-256/P-384/P-521 与 RSA）")
+            }
+
+            _ = try pr.readData() // comment
+            let padLen = pr.remaining
+            guard padLen < 16 else {
+                throw PrivateSSHAgentError.keyImportFailed("openssh-key-v1 填充长度异常")
+            }
+            if padLen > 0 {
+                for i in 1...padLen {
+                    let b = try pr.readUInt8()
+                    guard b == UInt8(i) else {
+                        throw PrivateSSHAgentError.keyImportFailed("openssh-key-v1 填充校验失败")
+                    }
+                }
+            }
+            guard gmConstantTimeEqual(pubBlob, expectedPubBlob) else {
+                throw PrivateSSHAgentError.keyImportFailed("私钥头部公钥与私钥体不匹配")
+            }
+            return try finalizeIdentity(keyId: keyId, comment: comment, keyType: kt, pubBlob: pubBlob, signer: signer)
+        }
+
+        if label == "RSA PRIVATE KEY" {
+            let (secKey, pubBlob) = try makeRSASecKey(pkcs1DER: der)
+            return try finalizeIdentity(keyId: keyId, comment: comment, keyType: "ssh-rsa", pubBlob: pubBlob, signer: .rsa(secKey))
+        }
+
+        if label == "EC PRIVATE KEY" {
+            return try parseSEC1ECPrivateKey(keyId: keyId, comment: comment, sec1DER: der)
+        }
+
+        if label == "PRIVATE KEY" {
+            var cur = SoftwareKeyASN1DER.Cursor(der)
+            let (seqTag, seqVal) = try cur.readTLV()
+            guard seqTag == 0x30 else {
+                throw PrivateSSHAgentError.keyImportFailed("PKCS#8 SEQUENCE 结构无效")
+            }
+            var sc = SoftwareKeyASN1DER.Cursor(seqVal)
+            _ = try sc.readUnsignedInteger() // version
+            let (algTag, algVal) = try sc.readTLV()
+            var (octTag, octVal) = try sc.readTLV()
+            defer { VaultCrypto.zeroMemory(&octVal) }
+            guard algTag == 0x30, octTag == 0x04 else {
+                throw PrivateSSHAgentError.keyImportFailed("PKCS#8 算法或私钥字段无效")
+            }
+
+            // Ed25519 OID: 1.3.101.112 (06 03 2B 65 70)
+            if algVal.starts(with: Data([0x06, 0x03, 0x2B, 0x65, 0x70])) {
+                var ic = SoftwareKeyASN1DER.Cursor(octVal)
+                var (innerTag, seed) = try ic.readTLV()
+                defer { VaultCrypto.zeroMemory(&seed) }
+                guard innerTag == 0x04, seed.count == 32 else {
+                    throw PrivateSSHAgentError.keyImportFailed("PKCS#8 Ed25519 种子长度无效")
+                }
+                let ck = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
+                var w = OpenSSHWireWriter()
+                w.writeString("ssh-ed25519")
+                w.writeData(ck.publicKey.rawRepresentation)
+                return try finalizeIdentity(keyId: keyId, comment: comment, keyType: "ssh-ed25519", pubBlob: w.data, signer: .ed25519(ck))
+            }
+
+            // EC Public Key OID: 1.2.840.10045.2.1 (06 07 2A 86 48 CE 3D 02 01)
+            if algVal.starts(with: Data([0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01])) {
+                return try parseSEC1ECPrivateKey(keyId: keyId, comment: comment, sec1DER: octVal, outerAlgParams: algVal)
+            }
+
+            // RSA Encryption OID: 1.2.840.113549.1.1.1 (06 09 2A 86 48 86 F7 0D 01 01 01)
+            if algVal.starts(with: Data([0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01])) {
+                let (secKey, pubBlob) = try makeRSASecKey(pkcs1DER: octVal)
+                return try finalizeIdentity(keyId: keyId, comment: comment, keyType: "ssh-rsa", pubBlob: pubBlob, signer: .rsa(secKey))
+            }
+        }
+
+        throw PrivateSSHAgentError.keyImportFailed("不支持的私钥编码格式：\(label)")
+    }
+}
+
+// MARK: - In-Process Peer-Verified SSH Agent Socket Server (`LOCAL_PEERPID` + Direct Child `/usr/bin/ssh`)
+
+private final class InProcessSSHAgentServer: @unchecked Sendable {
+    private enum AgentMsg {
+        static let failure: UInt8 = 5
+        static let requestIdentities: UInt8 = 11
+        static let identitiesAnswer: UInt8 = 12
+        static let signRequest: UInt8 = 13
+        static let signResponse: UInt8 = 14
+        static let extensionReq: UInt8 = 27
+        static let extensionFailure: UInt8 = 28
+    }
+
+    let socketPath: String
+    private let listenFD: Int32
+    private let dirFD: Int32
+    private let fileName: String
+    private let boundDev: dev_t
+    private let boundInode: UInt64
+
+    private let stateLock = NSLock()
+    private var identities: [LoadedSSHIdentity] = []
+    private var isStopped = false
+    private let acceptQueue = DispatchQueue(label: "com.uplayyou.glassmonitor.inproc-agent.accept", attributes: .concurrent)
+    private let connSemaphore = DispatchSemaphore(value: 24)
+
+    init(directoryURL: URL, socketFileName: String) throws {
+        let dirPath = directoryURL.standardizedFileURL.path
+        let socketPath = directoryURL.appendingPathComponent(socketFileName).standardizedFileURL.path
+        try SecureFS.validateSocketPathLength(socketPath)
+
+        let openedDirFD = open(dirPath, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)
+        guard openedDirFD >= 0 else {
+            throw PrivateSSHAgentError.agentStartFailed("无法安全打开运行时私有目录")
+        }
+        var keepDirFD = false
+        defer {
+            if !keepDirFD { close(openedDirFD) }
+        }
+
+        var dirSt = stat()
+        guard fstat(openedDirFD, &dirSt) == 0,
+              (dirSt.st_mode & S_IFMT) == S_IFDIR,
+              dirSt.st_uid == getuid(),
+              (dirSt.st_mode & 0o077) == 0 else {
+            throw PrivateSSHAgentError.agentStartFailed("运行时目录所有权或 0700 权限校验未通过")
+        }
+
+        let baseName = (socketFileName as NSString).lastPathComponent
+        guard baseName == socketFileName, !baseName.isEmpty, !baseName.contains("/") else {
+            throw PrivateSSHAgentError.agentStartFailed("非法 socket 文件名")
+        }
+
+        var existingSt = stat()
+        if fstatat(openedDirFD, baseName, &existingSt, AT_SYMLINK_NOFOLLOW) == 0 {
+            if (existingSt.st_mode & S_IFMT) == S_IFSOCK && existingSt.st_uid == getuid() {
+                _ = unlinkat(openedDirFD, baseName, 0)
+            } else {
+                throw PrivateSSHAgentError.agentStartFailed("目标 socket 路径已存在非套接字文件")
+            }
+        }
+
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw PrivateSSHAgentError.agentStartFailed("socket() 失败 (errno \(errno))")
+        }
+        guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else {
+            close(fd)
+            throw PrivateSSHAgentError.agentStartFailed("FD_CLOEXEC 设置失败")
+        }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let utf8 = Array(socketPath.utf8CString)
+        let maxSunLen = MemoryLayout.size(ofValue: addr.sun_path)
+        guard utf8.count <= maxSunLen else {
+            close(fd)
+            throw PrivateSSHAgentError.agentStartFailed("socket 路径超出 sun_path 上限")
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+            for i in 0..<utf8.count {
+                rawBuf[i] = UInt8(bitPattern: utf8[i])
+            }
+        }
+        let addrLen = socklen_t(MemoryLayout<sa_family_t>.size + MemoryLayout<UInt8>.size + utf8.count)
+        let oldMask = umask(0o177)
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, addrLen)
+            }
+        }
+        _ = umask(oldMask)
+        guard bindRC == 0 else {
+            let e = errno
+            close(fd)
+            throw PrivateSSHAgentError.agentStartFailed("bind() 失败 (errno \(e))")
+        }
+        guard chmod(socketPath, 0o600) == 0 else {
+            close(fd)
+            _ = unlinkat(openedDirFD, baseName, 0)
+            throw PrivateSSHAgentError.agentStartFailed("chmod 0600 失败")
+        }
+
+        var boundSt = stat()
+        guard fstatat(openedDirFD, baseName, &boundSt, AT_SYMLINK_NOFOLLOW) == 0,
+              (boundSt.st_mode & S_IFMT) == S_IFSOCK,
+              boundSt.st_uid == getuid(),
+              (boundSt.st_mode & 0o777) == 0o600,
+              listen(fd, 24) == 0 else {
+            close(fd)
+            _ = unlinkat(openedDirFD, baseName, 0)
+            throw PrivateSSHAgentError.agentStartFailed("socket 权限校验或 listen() 失败")
+        }
+
+        keepDirFD = true
+        self.socketPath = socketPath
+        self.listenFD = fd
+        self.dirFD = openedDirFD
+        self.fileName = baseName
+        self.boundDev = boundSt.st_dev
+        self.boundInode = UInt64(boundSt.st_ino)
+
+        acceptQueue.async { [weak self] in
+            self?.acceptLoop()
+        }
+    }
+
+    var isHealthy: Bool {
+        let stopped = stateLock.withLock { isStopped }
+        return !stopped && SecureFS.verifyPrivateSocket(socketPath)
+    }
+
+    func setIdentities(_ list: [LoadedSSHIdentity]) {
+        stateLock.withLock {
+            identities = list
+        }
+    }
+
+    func currentIdentities() -> [LoadedSSHIdentity] {
+        stateLock.withLock { identities }
+    }
+
+    func stop() {
+        let shouldClose: Bool = stateLock.withLock {
+            if isStopped { return false }
+            isStopped = true
+            identities.removeAll()
+            return true
+        }
+        guard shouldClose else { return }
+        _ = Darwin.shutdown(listenFD, SHUT_RDWR)
+        close(listenFD)
+
+        var st = stat()
+        if dirFD >= 0 {
+            if fstatat(dirFD, fileName, &st, AT_SYMLINK_NOFOLLOW) == 0,
+               (st.st_mode & S_IFMT) == S_IFSOCK,
+               st.st_dev == boundDev,
+               UInt64(st.st_ino) == boundInode {
+                _ = unlinkat(dirFD, fileName, 0)
+            }
+            close(dirFD)
+        }
+    }
+
+    private func acceptLoop() {
+        while true {
+            if stateLock.withLock({ isStopped }) { break }
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            if clientFD < 0 {
+                if errno == EINTR { continue }
+                if stateLock.withLock({ isStopped }) { break }
+                usleep(25_000)
+                continue
+            }
+            var noSigPipe: Int32 = 1
+            let configured = fcntl(clientFD, F_SETFD, FD_CLOEXEC) == 0
+                && setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size)) == 0
+            guard configured, connSemaphore.wait(timeout: .now()) == .success else {
+                close(clientFD)
+                continue
+            }
+            acceptQueue.async { [weak self] in
+                defer { self?.connSemaphore.signal() }
+                self?.handleClient(fd: clientFD)
+            }
+        }
+    }
+
+    private func handleClient(fd: Int32) {
+        defer { close(fd) }
+        // Kernel-level peer verification: ONLY `/usr/bin/ssh` spawned as a direct child/descendant of THIS process may talk to us!
+        guard let initialPeerPID = Self.verifyAuthorizedDirectSSHChild(fd: fd) else {
+            return
+        }
+
+        var tv = timeval(tv_sec: 15, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        while true {
+            guard let lenBytes = Self.readExact(fd: fd, count: 4) else { break }
+            let pktLen = Int(
+                (UInt32(lenBytes[0]) << 24) |
+                (UInt32(lenBytes[1]) << 16) |
+                (UInt32(lenBytes[2]) << 8) |
+                UInt32(lenBytes[3])
+            )
+            guard pktLen >= 1, pktLen <= 262_144,
+                  let payload = Self.readExact(fd: fd, count: pktLen) else {
+                break
+            }
+
+            if payload.first == AgentMsg.signRequest {
+                guard let currentPID = Self.verifyAuthorizedDirectSSHChild(fd: fd),
+                      currentPID == initialPeerPID else {
+                    break
+                }
+            }
+
+            let (replyPayload, shouldClose) = processPacket(payload)
+            let framed = OpenSSHWireWriter.framePacket(replyPayload)
+            guard Self.writeAll(fd: fd, data: framed) else { break }
+            if shouldClose { break }
+        }
+    }
+
+    private func processPacket(_ payload: Data) -> (Data, Bool) {
+        guard let msgType = payload.first else {
+            return (Data([AgentMsg.failure]), false)
+        }
+        let body = Data(payload.dropFirst())
+
+        switch msgType {
+        case AgentMsg.requestIdentities:
+            let snapshot = stateLock.withLock { identities }
+            var w = OpenSSHWireWriter()
+            w.writeUInt8(AgentMsg.identitiesAnswer)
+            w.writeUInt32(UInt32(snapshot.count))
+            for item in snapshot {
+                w.writeData(item.publicKeyBlob)
+                w.writeString(item.comment)
+            }
+            return (w.data, false)
+
+        case AgentMsg.extensionReq:
+            let r = OpenSSHWireReader(body)
+            guard let extName = try? r.readString() else {
+                return (Data([AgentMsg.failure]), true)
+            }
+            if extName == "session-bind@openssh.com" {
+                _ = try? r.readData()
+                _ = try? r.readData()
+                _ = try? r.readData()
+                let isForwarding = (try? r.readBool()) ?? true
+                if isForwarding {
+                    return (Data([AgentMsg.failure]), true)
+                }
+            }
+            return (Data([AgentMsg.extensionFailure]), false)
+
+        case AgentMsg.signRequest:
+            guard !VaultCrypto.shared.isVaultLocked else {
+                return (Data([AgentMsg.failure]), true)
+            }
+            do {
+                let r = OpenSSHWireReader(body)
+                let keyBlob = try r.readData()
+                let dataToSign = try r.readData()
+                let flags = try r.readUInt32()
+                guard r.remaining == 0 else {
+                    return (Data([AgentMsg.failure]), false)
+                }
+                let snapshot = stateLock.withLock { identities }
+                guard let matched = snapshot.first(where: { gmConstantTimeEqual($0.publicKeyBlob, keyBlob) }) else {
+                    return (Data([AgentMsg.failure]), false)
+                }
+                let sigBlob = try matched.signSSHAgentBlob(data: dataToSign, flags: flags)
+                var w = OpenSSHWireWriter()
+                w.writeUInt8(AgentMsg.signResponse)
+                w.writeData(sigBlob)
+                return (w.data, false)
+            } catch {
+                return (Data([AgentMsg.failure]), false)
+            }
+
+        default:
+            return (Data([AgentMsg.failure]), false)
+        }
+    }
+
+    private static func verifyAuthorizedDirectSSHChild(fd: Int32) -> pid_t? {
+        var cred = xucred()
+        var credLen = socklen_t(MemoryLayout<xucred>.size)
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &cred, &credLen) == 0,
+              cred.cr_version == XUCRED_VERSION,
+              cred.cr_uid == getuid() else {
+            return nil
+        }
+
+        var peerPID: pid_t = 0
+        var pidLen = socklen_t(MemoryLayout<pid_t>.size)
+        let myPID = getpid()
+        guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peerPID, &pidLen) == 0,
+              peerPID > 1,
+              peerPID != myPID else {
+            return nil
+        }
+
+        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let pathLen = gm_agent_proc_pidpath(peerPID, &pathBuf, UInt32(pathBuf.count))
+        guard pathLen > 0, String(cString: pathBuf) == "/usr/bin/ssh" else {
+            return nil
+        }
+
+        var cur = peerPID
+        let myUID = getuid()
+        for _ in 0..<3 {
+            var info = kinfo_proc()
+            var size = MemoryLayout<kinfo_proc>.size
+            var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, cur]
+            guard sysctl(&mib, 4, &info, &size, nil, 0) == 0,
+                  size == MemoryLayout<kinfo_proc>.size,
+                  info.kp_eproc.e_ucred.cr_uid == myUID else {
+                return nil
+            }
+            let ppid = info.kp_eproc.e_ppid
+            if ppid == myPID {
+                return peerPID
+            }
+            if ppid <= 1 {
+                return nil
+            }
+            cur = ppid
+        }
+        return nil
+    }
+
+    private static func readExact(fd: Int32, count: Int) -> Data? {
+        var buf = [UInt8](repeating: 0, count: count)
+        var offset = 0
+        while offset < count {
+            let n = buf.withUnsafeMutableBytes { raw in
+                Darwin.read(fd, raw.baseAddress!.advanced(by: offset), count - offset)
+            }
+            if n > 0 {
+                offset += n
+            } else if n == 0 {
+                return nil
+            } else if errno != EINTR {
+                return nil
+            }
+        }
+        return Data(buf)
+    }
+
+    private static func writeAll(fd: Int32, data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                if n > 0 {
+                    offset += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+}
+
+// MARK: - In-Process Multi-Algorithm SSH Agent Manager
+
 public struct InspectedSSHKey: Sendable {
     public let keyType: String
     public let publicKey: String
@@ -257,12 +1472,6 @@ public struct InspectedSSHKey: Sendable {
     public let storagePayload: Data
 }
 
-/// Serialized, isolated, on-demand app-private `/usr/bin/ssh-agent` manager:
-/// - Refuses key decryption/loading when `VaultCrypto.shared.isVaultLocked == true` (R-03)
-/// - Explicitly distinguishes "agent has no identities" from actual `ssh-add` errors (R-06)
-/// - Reference-counted activity leases (`beginActivity()`) automatically shut down `ssh-agent -D`
-///   1s after SSH handshakes finish so zero background `ssh-agent` processes or decrypted RAM keys linger while idle
-/// - Rolls back (terminates agent) on any partial sync failure and verifies post-load fingerprints on single-key load
 public final class PrivateSSHAgent: @unchecked Sendable {
     public final class ActivityToken: @unchecked Sendable {
         private let onRelease: @Sendable () -> Void
@@ -301,19 +1510,15 @@ public final class PrivateSSHAgent: @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "com.uplayyou.glassmonitor.private-agent")
-    private var agentProcess: Process?
-    private var socketPath: String?
+    private var server: InProcessSSHAgentServer?
     private var selectorURLsByKeyId: [String: URL] = [:]
     private var activeActivityCount: Int = 0
     private var idleShutdownWorkItem: DispatchWorkItem?
 
-    private let keyLifetimeSeconds = 300
     private let idleShutdownGraceSeconds: TimeInterval = 1.0
 
     private init() {}
 
-    /// Acquire a scoped activity lease for an in-flight SSH operation; once all leases release,
-    /// `ssh-agent -D` automatically shuts down after `idleShutdownGraceSeconds`.
     public func beginActivity() -> ActivityToken {
         queue.sync {
             idleShutdownWorkItem?.cancel()
@@ -345,8 +1550,6 @@ public final class PrivateSSHAgent: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + idleShutdownGraceSeconds, execute: work)
     }
 
-    /// Re-synchronize active keys ONLY if another concurrent SSH activity is still holding the agent open;
-    /// otherwise let the pending idle shutdown tear down the entire agent cleanly without redundant key reloads.
     public func resyncIfBusy(activeKeyIds: Set<String>) {
         let isBusy: Bool = queue.sync { activeActivityCount > 0 }
         if isBusy {
@@ -355,7 +1558,7 @@ public final class PrivateSSHAgent: @unchecked Sendable {
     }
 
     public func ensureRunning() throws -> String {
-        try queue.sync { try ensureRunningLocked() }
+        try queue.sync { try ensureRunningLocked().socketPath }
     }
 
     @discardableResult
@@ -374,7 +1577,7 @@ public final class PrivateSSHAgent: @unchecked Sendable {
                 if activeActivityCount == 0 {
                     terminateAndPurgeSelectorsLocked()
                 } else {
-                    try clearAllIdentitiesLocked()
+                    server?.setIdentities([])
                 }
                 return [:]
             }
@@ -383,56 +1586,33 @@ public final class PrivateSSHAgent: @unchecked Sendable {
                 throw VaultSecurityError.vaultLocked
             }
 
-            let sock = try ensureRunningLocked()
-            let clearRes = BoundedProcessRunner.runSync(
-                executable: "/usr/bin/ssh-add",
-                arguments: ["-D"],
-                env: agentEnv(sock: sock),
-                timeoutSeconds: 4.0
-            )
-            let activeSock: String
-            if clearRes.exitCode != 0 {
-                terminateAgentLocked()
-                activeSock = try ensureRunningLocked()
-            } else {
-                activeSock = sock
-            }
-
+            let srv = try ensureRunningLocked()
+            var loadedList: [LoadedSSHIdentity] = []
             var failedKeyErrors: [String: String] = [:]
-            do {
-                var expectedFPs: Set<String> = []
-                for key in targetKeys {
-                    guard !VaultCrypto.shared.isVaultLocked else {
-                        throw VaultSecurityError.vaultLocked
-                    }
-                    do {
-                        var pem = try MonitorDatabase.shared.loadDecryptedKeyPEM(id: key.id)
-                        defer { VaultCrypto.zeroMemory(&pem) }
-                        try addDecryptedPayloadLocked(&pem, toSock: activeSock)
-                        let pubURL = try writePublicKeySelectorFileLocked(for: key)
-                        selectorURLsByKeyId[key.id] = pubURL
-                        expectedFPs.insert(key.fingerprintSHA256)
-                    } catch VaultSecurityError.vaultLocked {
-                        throw VaultSecurityError.vaultLocked
-                    } catch {
-                        // Isolate single-key failures so one legacy/corrupted key never takes down other healthy hosts.
-                        failedKeyErrors[key.id] = error.localizedDescription
-                        if let stalePub = selectorURLsByKeyId.removeValue(forKey: key.id) {
-                            try? FileManager.default.removeItem(at: stalePub)
-                        }
-                    }
-                }
 
-                let loadedFPs = try queryLoadedFingerprintsLocked(sock: activeSock)
-                guard loadedFPs == expectedFPs else {
-                    throw PrivateSSHAgentError.agentSyncFailed("私有 ssh-agent 指纹核验不一致")
+            for key in targetKeys {
+                guard !VaultCrypto.shared.isVaultLocked else {
+                    srv.setIdentities([])
+                    throw VaultSecurityError.vaultLocked
                 }
-                return failedKeyErrors
-            } catch {
-                // Roll back completely on any agent-level integrity failure so no stale/partial identities remain (R-06)
-                terminateAgentLocked()
-                throw error
+                do {
+                    let identity = try loadIdentityRecordLocked(for: key)
+                    let pubURL = try writePublicKeySelectorFileLocked(for: key)
+                    selectorURLsByKeyId[key.id] = pubURL
+                    loadedList.append(identity)
+                } catch VaultSecurityError.vaultLocked {
+                    srv.setIdentities([])
+                    throw VaultSecurityError.vaultLocked
+                } catch {
+                    failedKeyErrors[key.id] = error.localizedDescription
+                    if let stalePub = selectorURLsByKeyId.removeValue(forKey: key.id) {
+                        try? FileManager.default.removeItem(at: stalePub)
+                    }
+                }
             }
+
+            srv.setIdentities(loadedList)
+            return failedKeyErrors
         }
     }
 
@@ -444,27 +1624,22 @@ public final class PrivateSSHAgent: @unchecked Sendable {
             guard let key = MonitorDatabase.shared.listManagedKeys().first(where: { $0.id == keyId }) else {
                 throw PrivateSSHAgentError.agentSyncFailed("密钥不存在或元数据校验失败")
             }
-            let sock = try ensureRunningLocked()
-            let loaded = try queryLoadedFingerprintsLocked(sock: sock)
-            if !loaded.contains(key.fingerprintSHA256) {
-                var pem = try MonitorDatabase.shared.loadDecryptedKeyPEM(id: key.id)
-                defer { VaultCrypto.zeroMemory(&pem) }
-                try addDecryptedPayloadLocked(&pem, toSock: sock)
-                // Post-load verification (R-06)
-                let postLoaded = try queryLoadedFingerprintsLocked(sock: sock)
-                guard postLoaded.contains(key.fingerprintSHA256) else {
-                    throw PrivateSSHAgentError.agentSyncFailed("单密钥加载后指纹核验失败")
-                }
+            let srv = try ensureRunningLocked()
+            var current = srv.currentIdentities()
+            if !current.contains(where: { $0.fingerprintSHA256 == key.fingerprintSHA256 }) {
+                let loaded = try loadIdentityRecordLocked(for: key)
+                current.append(loaded)
+                srv.setIdentities(current)
             }
             let pubURL = try writePublicKeySelectorFileLocked(for: key)
             selectorURLsByKeyId[key.id] = pubURL
-            return (sock, pubURL)
+            return (srv.socketPath, pubURL)
         }
     }
 
     public func clearAllIdentities() {
         queue.sync {
-            try? clearAllIdentitiesLocked()
+            server?.setIdentities([])
         }
     }
 
@@ -476,12 +1651,6 @@ public final class PrivateSSHAgent: @unchecked Sendable {
         }
     }
 
-    /// Inspect a key file on disk and return an unencrypted PEM payload ready to be sealed inside
-    /// the app's own AES-256-GCM encrypted SQLite vault (never modifies the original file on disk,
-    /// and never stores external disk path pointers).
-    /// - If the key is passphrase-protected and `passphrase == nil`, throws `.passphraseRequired`.
-    /// - If `passphrase` is provided, strips the passphrase on an ephemeral `0600` copy via `ssh-keygen` + `SSH_ASKPASS`,
-    ///   zero-overwrites and unlinks all ephemeral files, validates the decrypted PEM, and returns it.
     public func inspectKeyFile(at url: URL, passphrase: String? = nil) throws -> InspectedSSHKey {
         let canonical = url.standardizedFileURL.path
         var st = stat()
@@ -498,8 +1667,6 @@ public final class PrivateSSHAgent: @unchecked Sendable {
         return try inspectPEMData(data, passphrase: passphrase)
     }
 
-    /// Inspect raw PEM bytes (from file, clipboard, or pasted text) and return an unencrypted PEM payload
-    /// ready to be sealed inside the app's own AES-256-GCM encrypted SQLite vault.
     public func inspectPEMData(_ rawInput: Data, passphrase: String? = nil) throws -> InspectedSSHKey {
         guard rawInput.count >= 64, rawInput.count <= 65_536 else {
             throw PrivateSSHAgentError.keyImportFailed("私钥长度异常（允许 64 B – 64 KiB）")
@@ -518,46 +1685,22 @@ public final class PrivateSSHAgent: @unchecked Sendable {
                 fingerprintSHA256: inspected.fingerprintSHA256,
                 storagePayload: data
             )
-        } catch let pemErr {
+        } catch let err {
             VaultCrypto.zeroMemory(&data)
-            if isPassphraseProtectedPEM(rawInput) {
-                throw PrivateSSHAgentError.passphraseRequired
-            }
-            throw pemErr
+            throw err
         }
     }
 
-    /// Generate a brand-new dedicated `ecdsa-sha2-nistp384` keypair ephemerally inside the private runtime dir,
-    /// read its unencrypted PEM into memory, securely shred & unlink all temp files, and return it
-    /// for AES-256-GCM vault storage (never touches `~/.ssh/`).
+    /// Generate a brand-new dedicated `ecdsa-sha2-nistp384` keypair purely in memory via CryptoKit
+    /// (zero temporary key files written to disk, zero subprocesses spawned).
     public func generateDedicatedECDSAP384Key(comment: String = "glassmonitor") throws -> InspectedSSHKey {
-        try SecureFS.ensurePrivateDirectory(SecureFS.agentRuntimeDirectory, excludeFromBackup: true)
-        let token = VaultCrypto.shortHexHash("\(getpid())|\(UUID().uuidString)", bytes: 6)
-        let keyURL = SecureFS.agentRuntimeDirectory.appendingPathComponent("gen-\(token)")
-        let pubURL = URL(fileURLWithPath: keyURL.path + ".pub")
-        defer {
-            SecureFS.secureDeleteFile(keyURL)
-            SecureFS.secureDeleteFile(pubURL)
-        }
-
         let cleanComment = String(
             comment.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "." || $0 == "@") }
                 .prefix(48)
         )
         let effectiveComment = cleanComment.isEmpty ? "glassmonitor" : cleanComment
-
-        let res = BoundedProcessRunner.runSync(
-            executable: "/usr/bin/ssh-keygen",
-            arguments: ["-q", "-t", "ecdsa", "-b", "384", "-N", "", "-C", effectiveComment, "-f", keyURL.path],
-            env: ["PATH": "/usr/bin:/bin"],
-            timeoutSeconds: 6.0
-        )
-        guard res.exitCode == 0 else {
-            let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw PrivateSSHAgentError.keyImportFailed(err.isEmpty ? "ssh-keygen 生成 ECDSA P-384 密钥失败" : err)
-        }
-
-        var pem = try Data(contentsOf: keyURL)
+        let p384Key = P384.Signing.PrivateKey()
+        var pem = OpenSSHSoftwareKeyCodec.encodeOpenSSHPrivateKeyP384(p384Key, comment: effectiveComment)
         do {
             let inspected = try validateAndInspectPEM(&pem)
             return InspectedSSHKey(
@@ -570,31 +1713,6 @@ public final class PrivateSSHAgent: @unchecked Sendable {
             VaultCrypto.zeroMemory(&pem)
             throw error
         }
-    }
-
-    private func isPassphraseProtectedPEM(_ rawPEM: Data) -> Bool {
-        guard (try? SecureFS.ensurePrivateDirectory(SecureFS.agentRuntimeDirectory, excludeFromBackup: true)) != nil else {
-            return false
-        }
-        let token = VaultCrypto.shortHexHash("\(getpid())|\(UUID().uuidString)", bytes: 6)
-        let probeURL = SecureFS.agentRuntimeDirectory.appendingPathComponent("chk-\(token)")
-        defer { SecureFS.secureDeleteFile(probeURL) }
-
-        var payload = rawPEM
-        defer { VaultCrypto.zeroMemory(&payload) }
-        if payload.last != 0x0A { payload.append(0x0A) }
-        guard (try? SecureFS.writePrivateFile(payload, to: probeURL, mode: 0o600, excludeFromBackup: true)) != nil else {
-            return false
-        }
-
-        let res = BoundedProcessRunner.runSync(
-            executable: "/usr/bin/ssh-keygen",
-            arguments: ["-y", "-P", "", "-f", probeURL.path],
-            env: ["PATH": "/usr/bin:/bin"],
-            timeoutSeconds: 4.0
-        )
-        let combined = (res.stdout + "\n" + res.stderr).lowercased()
-        return combined.contains("incorrect passphrase")
     }
 
     private func decryptAndInspectPEM(_ encryptedPEM: Data, passphrase: String) throws -> InspectedSSHKey {
@@ -660,105 +1778,13 @@ public final class PrivateSSHAgent: @unchecked Sendable {
         }
     }
 
-    private func addDecryptedPayloadLocked(_ payload: inout Data, toSock sock: String) throws {
-        if let legacyPath = Self.parseAppleKeychainReference(from: payload) {
-            throw PrivateSSHAgentError.agentSyncFailed(
-                "检测到旧版外部路径引用（\(legacyPath)），当前版本已统一将私钥存于内置加密库；请撤销后重新导入（支持输入口令自动解密转存）或生成专用 ECDSA P-384 密钥"
-            )
-        }
-
-        if payload.last != 0x0A { payload.append(0x0A) }
-        let addRes = BoundedProcessRunner.runSync(
-            executable: "/usr/bin/ssh-add",
-            arguments: ["-t", "\(keyLifetimeSeconds)", "-"],
-            env: agentEnv(sock: sock),
-            stdinData: payload,
-            timeoutSeconds: 4.0
-        )
-        guard addRes.exitCode == 0 else {
-            throw PrivateSSHAgentError.agentSyncFailed(
-                addRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            )
-        }
-    }
-
     public func validateAndInspectPEM(_ rawPEM: inout Data) throws -> (keyType: String, publicKey: String, fingerprintSHA256: String) {
-        guard rawPEM.count >= 64, rawPEM.count <= 65_536 else {
-            throw PrivateSSHAgentError.keyImportFailed("私钥长度异常（允许 64 B – 64 KiB）")
-        }
-        try SecureFS.ensurePrivateDirectory(SecureFS.agentRuntimeDirectory, excludeFromBackup: true)
-        let probeSock = SecureFS.agentRuntimeDirectory.appendingPathComponent("p-\(VaultCrypto.shortHexHash(UUID().uuidString, bytes: 4)).sock")
-        try SecureFS.validateSocketPathLength(probeSock.path)
-
-        let agent = Process()
-        agent.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-agent")
-        agent.arguments = ["-D", "-a", probeSock.path]
-        agent.standardInput = FileHandle.nullDevice
-        agent.standardOutput = FileHandle.nullDevice
-        agent.standardError = FileHandle.nullDevice
-        try agent.run()
-        defer {
-            if agent.isRunning {
-                agent.terminate()
-                let deadline = Date().addingTimeInterval(0.5)
-                while agent.isRunning && Date() < deadline { usleep(20_000) }
-                if agent.isRunning { _ = Darwin.kill(agent.processIdentifier, SIGKILL) }
-                agent.waitUntilExit()
-            }
-            try? FileManager.default.removeItem(at: probeSock)
-        }
-
-        let deadline = Date().addingTimeInterval(1.2)
-        while !SecureFS.verifyPrivateSocket(probeSock.path) && Date() < deadline {
-            usleep(20_000)
-        }
-        guard agent.isRunning && SecureFS.verifyPrivateSocket(probeSock.path) else {
-            throw PrivateSSHAgentError.keyImportFailed("临时验证 agent 未能建立安全 socket")
-        }
-
-        // Strict empty-agent verification (distinguishing "no identities" from real ssh-add errors, R-06)
-        let preFPs = try queryLoadedFingerprintsLocked(sock: probeSock.path)
-        guard preFPs.isEmpty else {
-            throw PrivateSSHAgentError.keyImportFailed("临时验证 agent 状态异常（预期为空）")
-        }
-
-        if rawPEM.last != 0x0A { rawPEM.append(0x0A) }
-        let env = agentEnv(sock: probeSock.path)
-        let addRes = BoundedProcessRunner.runSync(
-            executable: "/usr/bin/ssh-add",
-            arguments: ["-t", "60", "-"],
-            env: env,
-            stdinData: rawPEM,
-            timeoutSeconds: 4.0
+        let loaded = try OpenSSHSoftwareKeyCodec.loadSoftwareIdentity(
+            keyId: "inspect",
+            comment: "glassmonitor",
+            rawPEM: rawPEM
         )
-        guard addRes.exitCode == 0 else {
-            let err = addRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw PrivateSSHAgentError.keyImportFailed(
-                err.isEmpty ? "私钥格式无效或带有密码短语（暂仅支持无密码短语私钥）" : err
-            )
-        }
-
-        let listRes = BoundedProcessRunner.runSync(executable: "/usr/bin/ssh-add", arguments: ["-L"], env: env, timeoutSeconds: 3.0)
-        let lines = listRes.stdout
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard listRes.exitCode == 0, lines.count == 1, let firstLine = lines.first else {
-            throw PrivateSSHAgentError.keyImportFailed("私钥文件必须仅包含单个有效 SSH 私钥")
-        }
-
-        let parts = firstLine.split(whereSeparator: { $0 == " " || $0 == "\t" })
-        guard parts.count >= 2 else {
-            throw PrivateSSHAgentError.keyImportFailed("公钥格式异常")
-        }
-        let keyType = String(parts[0])
-        let pubB64 = String(parts[1])
-        guard SSHInputValidator.isSafeKeyType(keyType),
-              SSHInputValidator.isSafePublicKeyBase64(pubB64),
-              let fp = VaultCrypto.sshFingerprintSHA256(publicKeyLine: "\(keyType) \(pubB64)") else {
-            throw PrivateSSHAgentError.keyImportFailed("无法计算有效 SHA256 指纹")
-        }
-        return (keyType, pubB64, fp)
+        return (loaded.keyType, loaded.publicKeyBase64, loaded.fingerprintSHA256)
     }
 
     public func scanHostFingerprints(host: String, port: Int) async throws -> [TrustedHostFingerprint] {
@@ -804,8 +1830,6 @@ public final class PrivateSSHAgent: @unchecked Sendable {
         return out
     }
 
-    /// Look up an existing `ssh-rsa` host public key in `~/.ssh/known_hosts` using `ssh-keygen -F`
-    /// (supports both plaintext and `HashKnownHosts` hashed entries; skips `@revoked` and `@cert-authority`).
     public func lookupRSAFingerprintInUserKnownHosts(
         host: String,
         port: Int,
@@ -867,8 +1891,6 @@ public final class PrivateSSHAgent: @unchecked Sendable {
         public let identityFiles: [String]
     }
 
-    /// One-time resolution against user `~/.ssh/config` using `ssh -G` (ONLY used during first-launch bootstrap
-    /// or explicit user-triggered `~/.ssh/config` import — never called during routine SSH telemetry polling!).
     public func resolveFromUserSSHConfigOnce(
         for sshHost: String,
         port: Int?,
@@ -938,67 +1960,40 @@ public final class PrivateSSHAgent: @unchecked Sendable {
         )
     }
 
-    /// Resolve OpenSSH `IdentityFile` candidates for a host/alias in priority order using `ssh -G`.
     public func resolveCandidateIdentityFiles(for sshHost: String, port: Int?, username: String?) async -> [String] {
         (await resolveFromUserSSHConfigOnce(for: sshHost, port: port, username: username))?.identityFiles ?? []
     }
 
     // MARK: - Locked Internals
 
-    private func ensureRunningLocked() throws -> String {
-        if let proc = agentProcess, proc.isRunning, let path = socketPath,
-           SecureFS.verifyPrivateSocket(path) {
-            return path
+    private func ensureRunningLocked() throws -> InProcessSSHAgentServer {
+        if let srv = server, srv.isHealthy {
+            return srv
         }
         terminateAgentLocked()
 
         try SecureFS.ensurePrivateDirectory(SecureFS.agentRuntimeDirectory, excludeFromBackup: true)
-        let sockName = "a-\(VaultCrypto.shortHexHash("\(getpid())|\(UUID().uuidString)", bytes: 4)).sock"
-        let sockURL = SecureFS.agentRuntimeDirectory.appendingPathComponent(sockName)
-        try SecureFS.validateSocketPathLength(sockURL.path)
-        try? FileManager.default.removeItem(at: sockURL)
-
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-agent")
-        proc.arguments = ["-D", "-a", sockURL.path]
-        proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try proc.run()
-
-        let deadline = Date().addingTimeInterval(1.5)
-        while !SecureFS.verifyPrivateSocket(sockURL.path) && Date() < deadline {
-            usleep(20_000)
-        }
-        guard proc.isRunning && SecureFS.verifyPrivateSocket(sockURL.path) else {
-            if proc.isRunning { proc.terminate(); proc.waitUntilExit() }
-            try? FileManager.default.removeItem(at: sockURL)
-            throw PrivateSSHAgentError.agentStartFailed("socket 未通过安全校验")
-        }
-
-        self.agentProcess = proc
-        self.socketPath = sockURL.path
-        let pidURL = SecureFS.agentRuntimeDirectory.appendingPathComponent("agent.pid")
-        try? SecureFS.writePrivateFile(Data("\(proc.processIdentifier)\n".utf8), to: pidURL, mode: 0o600, excludeFromBackup: true)
-        return sockURL.path
+        let sockName = "s-\(VaultCrypto.shortHexHash("\(getpid())|\(UUID().uuidString)", bytes: 4)).sock"
+        let srv = try InProcessSSHAgentServer(directoryURL: SecureFS.agentRuntimeDirectory, socketFileName: sockName)
+        self.server = srv
+        return srv
     }
 
-    private func clearAllIdentitiesLocked() throws {
-        guard let proc = agentProcess, proc.isRunning, let sock = socketPath,
-              SecureFS.verifyPrivateSocket(sock) else {
-            terminateAgentLocked()
-            return
+    private func loadIdentityRecordLocked(for key: ManagedSSHKey) throws -> LoadedSSHIdentity {
+        var payload = try MonitorDatabase.shared.loadDecryptedKeyPEM(id: key.id)
+        defer { VaultCrypto.zeroMemory(&payload) }
+        if let legacyPath = Self.parseAppleKeychainReference(from: payload) {
+            throw PrivateSSHAgentError.agentSyncFailed(
+                "检测到旧版外部路径引用（\(legacyPath)），当前版本已统一将私钥存于内置加密库；请撤销后重新导入或生成专用 ECDSA P-384 密钥"
+            )
         }
-        let res = BoundedProcessRunner.runSync(
-            executable: "/usr/bin/ssh-add",
-            arguments: ["-D"],
-            env: agentEnv(sock: sock),
-            timeoutSeconds: 4.0
+        let cleanComment = "glassmonitor-\(key.id.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") })"
+        return try OpenSSHSoftwareKeyCodec.loadSoftwareIdentity(
+            keyId: key.id,
+            comment: cleanComment,
+            rawPEM: payload,
+            expectedKeyRecord: key
         )
-        let remaining = try? queryLoadedFingerprintsLocked(sock: sock)
-        if res.exitCode != 0 || remaining == nil || !(remaining?.isEmpty ?? false) {
-            terminateAgentLocked()
-        }
     }
 
     private func terminateAndPurgeSelectorsLocked() {
@@ -1010,50 +2005,8 @@ public final class PrivateSSHAgent: @unchecked Sendable {
     }
 
     private func terminateAgentLocked() {
-        if let proc = agentProcess {
-            if proc.isRunning {
-                proc.terminate()
-                let deadline = Date().addingTimeInterval(0.5)
-                while proc.isRunning && Date() < deadline { usleep(20_000) }
-                if proc.isRunning { _ = Darwin.kill(proc.processIdentifier, SIGKILL) }
-                proc.waitUntilExit()
-            }
-            agentProcess = nil
-        }
-        if let sock = socketPath {
-            try? FileManager.default.removeItem(atPath: sock)
-            socketPath = nil
-        }
-        let pidURL = SecureFS.agentRuntimeDirectory.appendingPathComponent("agent.pid")
-        try? FileManager.default.removeItem(at: pidURL)
-    }
-
-    /// Distinguish empty agent (`exit 1` + `"no identities"`) from genuine `ssh-add` failures (R-06).
-    private func queryLoadedFingerprintsLocked(sock: String) throws -> Set<String> {
-        let res = BoundedProcessRunner.runSync(
-            executable: "/usr/bin/ssh-add",
-            arguments: ["-l", "-E", "sha256"],
-            env: agentEnv(sock: sock),
-            timeoutSeconds: 3.0
-        )
-        if res.exitCode == 1 {
-            let combined = (res.stdout + "\n" + res.stderr).lowercased()
-            if combined.contains("no identities") {
-                return []
-            }
-            throw PrivateSSHAgentError.agentSyncFailed("ssh-add 查询失败：\(combined.trimmingCharacters(in: .whitespacesAndNewlines))")
-        }
-        guard res.exitCode == 0 else {
-            throw PrivateSSHAgentError.agentSyncFailed("ssh-add 返回错误码 \(res.exitCode)")
-        }
-        var fps: Set<String> = []
-        for line in res.stdout.components(separatedBy: .newlines) {
-            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            if parts.count >= 2, parts[1].hasPrefix("SHA256:") {
-                fps.insert(String(parts[1]))
-            }
-        }
-        return fps
+        server?.stop()
+        server = nil
     }
 
     private func writePublicKeySelectorFileLocked(for key: ManagedSSHKey) throws -> URL {
@@ -1062,15 +2015,6 @@ public final class PrivateSSHAgent: @unchecked Sendable {
         let line = "\(key.keyType) \(key.publicKey) glassmonitor-\(safeId)\n"
         try SecureFS.writePrivateFile(Data(line.utf8), to: url, excludeFromBackup: true)
         return url
-    }
-
-    private func agentEnv(sock: String) -> [String: String] {
-        [
-            "SSH_AUTH_SOCK": sock,
-            "SSH_ASKPASS_REQUIRE": "never",
-            "DISPLAY": "",
-            "PATH": "/usr/bin:/bin",
-        ]
     }
 }
 
@@ -1083,8 +2027,6 @@ public struct SSHKeyMigrationReport: Sendable {
     public let skippedReasons: [String]
 }
 
-/// Automatically migrates disk SSH private keys referenced by hosts (`IdentityFile` or `~/.ssh/config`)
-/// into the AES-256-GCM + Keychain encrypted SQLite vault, deduplicating by SHA256 fingerprint.
 public struct DiscoveredSSHHostCandidate: Identifiable, Sendable {
     public var id: String { server.id }
     public let server: ServerConfig
@@ -1093,8 +2035,33 @@ public struct DiscoveredSSHHostCandidate: Identifiable, Sendable {
 }
 
 public enum SSHKeyMigrator {
-    /// Pure read-only scan of `~/.ssh/config` + `~/.ssh/known_hosts` for the interactive onboarding / import UI.
-    /// Does NOT touch SQLite or Keychain until the user explicitly confirms which hosts to import.
+    fileprivate static func expandIdentityFileCandidates(_ rawPaths: [String]) -> [String] {
+        var out: [String] = []
+        var seen: Set<String> = []
+        for path in rawPaths {
+            let expanded: [String]
+            if path.contains("*") || path.contains("?") {
+                var gt = glob_t()
+                let rc = path.withCString { glob($0, 0, nil, &gt) }
+                defer { globfree(&gt) }
+                if rc == 0, let pathv = gt.gl_pathv {
+                    expanded = (0..<Int(gt.gl_matchc)).compactMap { pathv[$0].map { String(cString: $0) } }
+                } else {
+                    expanded = []
+                }
+            } else {
+                expanded = [path]
+            }
+            for item in expanded where !item.lowercased().hasSuffix(".pub") {
+                let canonical = URL(fileURLWithPath: item).standardizedFileURL.path
+                if seen.insert(canonical).inserted {
+                    out.append(canonical)
+                }
+            }
+        }
+        return out
+    }
+
     public static func discoverCandidatesFromUserSSHConfig() async -> [DiscoveredSSHHostCandidate] {
         let parsed = SSHConfigImporter.parseDefaultSSHConfig()
         guard !parsed.isEmpty else { return [] }
@@ -1122,8 +2089,7 @@ public enum SSHKeyMigrator {
             }
 
             var foundKeyPath: String? = nil
-            for path in candidateKeys {
-                let canonical = URL(fileURLWithPath: path).standardizedFileURL.path
+            for canonical in expandIdentityFileCandidates(candidateKeys) {
                 let url = URL(fileURLWithPath: canonical)
                 if FileManager.default.fileExists(atPath: canonical),
                    let rv = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
@@ -1158,8 +2124,6 @@ public enum SSHKeyMigrator {
         return results
     }
 
-    /// Persist user-selected `~/.ssh/known_hosts` RSA fingerprints into the HMAC-verified SQLite trust store,
-    /// skipping any `(host, port, isHostKeyAlias, keyType)` that already exists in SQLite (never overwrites existing trust).
     public static func importKnownHostsFingerprints(_ candidates: [TrustedHostFingerprint]) throws -> Int {
         guard !candidates.isEmpty else { return 0 }
         let existing = try MonitorDatabase.shared.listVerifiedHostFingerprints()
@@ -1179,11 +2143,6 @@ public enum SSHKeyMigrator {
         return toInsert.count
     }
 
-    /// One-time bootstrap / import from user `~/.ssh/config`:
-    /// - If `existingServers` is empty (fresh first launch), parses `~/.ssh/config`.
-    /// - Resolves each host's concrete `HostName`, `Port`, `User`, and `HostKeyAlias` ONCE from `~/.ssh/config`
-    ///   and persists them in the `ServerConfig` records for SQLite + app-managed `ssh_config`.
-    /// - Automatically encrypts & migrates referenced SSH private keys into the Keychain/SQLite vault.
     public static func bootstrapAndMigrateFromUserSSHConfig(existingServers: [ServerConfig]) async -> SSHKeyMigrationReport {
         var working = existingServers.isEmpty ? SSHConfigImporter.parseDefaultSSHConfig() : existingServers
         guard !working.isEmpty else {
@@ -1248,24 +2207,23 @@ public enum SSHKeyMigrator {
                 continue
             }
 
-            var candidates: [String] = []
+            var rawCandidates: [String] = []
             if let explicit = updatedServers[idx].identityFile?.trimmingCharacters(in: .whitespacesAndNewlines),
                !explicit.isEmpty {
-                candidates.append((explicit as NSString).expandingTildeInPath)
+                rawCandidates.append((explicit as NSString).expandingTildeInPath)
             } else {
                 let resolved = await PrivateSSHAgent.shared.resolveCandidateIdentityFiles(
                     for: updatedServers[idx].sshHost,
                     port: updatedServers[idx].port,
                     username: updatedServers[idx].username
                 )
-                candidates.append(contentsOf: resolved)
+                rawCandidates.append(contentsOf: resolved)
             }
 
             var migratedForHost = false
             var lastReason: String? = nil
 
-            for path in candidates {
-                let canonical = URL(fileURLWithPath: path).standardizedFileURL.path
+            for canonical in expandIdentityFileCandidates(rawCandidates) {
                 if let cached = cacheByPath[canonical] {
                     updatedServers[idx].managedKeyId = cached.id
                     updatedServers[idx].identityFile = nil

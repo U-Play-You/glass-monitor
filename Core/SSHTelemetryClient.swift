@@ -475,7 +475,6 @@ public final class SSHTelemetryClient: @unchecked Sendable {
                 let loaded = try PrivateSSHAgent.shared.ensureSingleKeyLoaded(keyId: keyId)
                 env["SSH_AUTH_SOCK"] = loaded.socketPath
                 args.append(contentsOf: [
-                    "-o", "IdentityAgent=\(loaded.socketPath)",
                     "-o", "IdentitiesOnly=yes",
                     "-i", loaded.pubSelectorURL.path,
                 ])

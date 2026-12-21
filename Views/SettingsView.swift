@@ -583,7 +583,7 @@ public final class SettingsEditorViewModel: ObservableObject {
                     self.servers[i].managedKeyId = nil
                 }
                 self.managedKeys = MonitorDatabase.shared.listManagedKeys()
-                self.statusMessage = "已确认从加密数据库与私有 ssh-agent 中撤销私钥「\(key.name)」"
+                self.statusMessage = "已确认从加密数据库与进程内 SSH Agent 中撤销私钥「\(key.name)」"
             } catch {
                 self.managedKeys = MonitorDatabase.shared.listManagedKeys()
                 self.statusMessage = "撤销私钥失败：\(error.localizedDescription)"
@@ -1224,7 +1224,7 @@ public struct SettingsRootView: View {
                             .controlSize(.small)
                     }
 
-                    Text(verbatim: "说明：所有导入或生成的私钥均以解密后的 PEM 形态经 AES-256-GCM（Keychain 256-bit 主密钥）存入内置数据库，导入后彻底脱离 ~/.ssh/ 磁盘文件依赖（支持导入带口令私钥一次性解密转存，不修改原文件）。后台仅按需加载已启用主机引用的私钥（握手结束 1 秒后自动回收，锁屏/休眠自动清空）。")
+                    Text(verbatim: "说明：所有导入或生成的私钥均以解密后的 PEM 形态经 AES-256-GCM（Keychain 256-bit 主密钥）存入内置数据库，导入后脱离 ~/.ssh/ 磁盘文件依赖（支持 Ed25519、ECDSA P-256/P-384/P-521 与 RSA，带口令私钥可一次性解密转存且不修改原文件）。签名通过进程内 LOCAL_PEERPID + 父进程链校验 Agent 完成（无外部 ssh-agent 子进程，仅放行本应用直属 /usr/bin/ssh，握手结束 1 秒后自动销毁套接字并释放内存密钥）。")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
 

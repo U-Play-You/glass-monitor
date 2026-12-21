@@ -47,14 +47,14 @@
 
 1. **远端无探针与零配置改动**：被监控服务器无需安装二进制探针或后台服务，也不修改 `~/.ssh/authorized_keys`，仅在低频轮询时执行单条只读 `/proc` 采样命令读取 CPU、内存、实时上下行速率、运行时长与硬件温度。
 2. **本地自包含加密密钥库**：内置 SQLite、macOS Keychain 与 CryptoKit `AES-256-GCM` 私钥库及 `HKDF-HMAC-SHA256` 完整性校验指纹表；支持在库内直接生成监控专用 ECDSA P-384 密钥，或一次性解密转存既有私钥，导入后不再依赖 `~/.ssh/` 目录下的磁盘文件或全局 `ssh_config`。
-3. **按需拉起、空闲无驻留进程**：私有 `ssh-agent -D` 仅在 SSH 握手期间按需拉起，采样结束 1 秒后自动退出，并禁用 `ControlMaster` 连接复用（空闲时后台无 `ssh-agent` 与 `ssh [mux]` 驻留），配合锁屏或休眠即时锁库断连与启动时孤儿进程回收！
+3. **进程内对端校验签名、零外部 `ssh-agent`**：不依赖外部 `/usr/bin/ssh-agent` 或 `/usr/bin/ssh-add` 子进程，改用进程内 Unix Domain Socket 服务（原生支持 Ed25519、ECDSA P-256/P-384/P-521 与 RSA SHA-256/512），通过 XNU 内核 `LOCAL_PEERCRED`、`LOCAL_PEERPID`、`proc_pidpath == "/usr/bin/ssh"` 及 `KERN_PROC_PID` 父进程链核验，只允许当前 `Glass Monitor` 进程直接拉起的 `/usr/bin/ssh` 子进程请求签名，握手结束 1 秒后自动销毁监听套接字并清空内存解密私钥，同时禁用 `ControlMaster` 连接复用！
 
 ---
 
 ## 设计与实现
 
 - **本地加密私钥与防篡改指纹库**：数据库保存在 `~/Library/Application Support/GlassMonitor/monitor.sqlite`，以 `O_NOFOLLOW`、`SQLITE_OPEN_NOFOLLOW` 打开并将目录权限设为 `0700`、主库及 WAL/SHM 文件设为 `0600`，开启 `PRAGMA secure_delete = ON`，同时排除 Time Machine 与 iCloud 备份。使用 macOS Keychain 托管 256-bit 主密钥（Developer ID 签名版优先采用 Data Protection Keychain `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`，本地 Ad-hoc 构建自动兼容非同步登录钥匙串），对托管 SSH 私钥执行带规范化 v2 AAD 的 `AES-256-GCM` 认证加密；主机指纹表默认扫描与核验 `ssh-rsa`，并由 `HKDF-HMAC-SHA256` 逐行保护完整性。支持在库内一键生成专用 ECDSA P-384（`ecdsa-sha2-nistp384`）密钥对并复制公钥，也支持从文件或剪贴板导入无口令私钥，或通过一次性 `SSH_ASKPASS` 沙盒副本解密转存带口令私钥（不修改原文件）；单把密钥异常时自动隔离，查看私钥明文需经 Touch ID 或系统密码验证，并在失焦、关窗、锁屏或 20 秒后自动清零。
-- **独立受控 `ssh_config` 与进程生命周期**：仅在首次启动引导或手动导入时只读扫描一次 `~/.ssh/config` 与 `~/.ssh/known_hosts`（支持递归展开 `Include`），将勾选主机的连接参数、关联私钥与 `ssh-rsa` 指纹入库，随后生成仅含白名单指令的私有 `ssh_config`（`0600` 权限，限定 `HostKeyAlgorithms rsa-sha2-512,rsa-sha2-256`，禁用 `ForwardAgent`、`ForwardX11`、`PermitLocalCommand` 与 `KnownHostsCommand`），阻断 `ProxyCommand` 与 `Match exec` 注入路径。采用引用计数按需拉起私有 `/usr/bin/ssh-agent -D`，仅在活跃 SSH 操作期间短暂注入已启用主机的私钥，操作完成后 1 秒自动销毁进程与选择器；拦截 `SIGTERM`、`SIGINT`、`SIGHUP` 完成清理，并通过 `O_CLOEXEC` `flock` 实例锁在启动时回收异常退出遗留的孤儿 `ssh-agent` 与 `gm-*` 临时目录。默认禁用 OpenSSH `ControlMaster` 连接复用，并开启 Hardened Runtime（`--options runtime`）、`ptrace(PT_DENY_ATTACH)` 与 `RLIMIT_CORE = 0` 进程防护。
+- **独立受控 `ssh_config` 与进程内内核态对端校验 Agent**：仅在首次启动引导或手动导入时只读扫描一次 `~/.ssh/config` 与 `~/.ssh/known_hosts`（支持递归展开 `Include`），将勾选主机的连接参数、关联私钥与 `ssh-rsa` 指纹入库，随后生成仅含白名单指令的私有 `ssh_config`（`0600` 权限，限定 `HostKeyAlgorithms rsa-sha2-512,rsa-sha2-256`，禁用 `ForwardAgent`、`ForwardX11`、`PermitLocalCommand` 与 `KnownHostsCommand`），阻断 `ProxyCommand` 与 `Match exec` 注入路径。彻底移除外部 `/usr/bin/ssh-agent` 与 `/usr/bin/ssh-add` 子进程，采用进程内多算法 SSH Agent（基于 `CryptoKit` 与 `SecKey` 原生支持 `openssh-key-v1`、传统 PEM 与 PKCS#8 格式的 Ed25519、ECDSA P-256/P-384/P-521 及 RSA SHA-256/512 签名），经 `LOCAL_PEERPID` 与父进程链校验仅放行本应用直属 `/usr/bin/ssh` 子进程，`SSH_AUTH_SOCK` 仅经子进程环境变量传递（不出现在 `ps` 参数列），采样结束 1 秒后自动销毁监听套接字并清空内存密钥。默认禁用 OpenSSH `ControlMaster` 连接复用，拦截 `SIGTERM`、`SIGINT`、`SIGHUP` 完成清理，并开启 Hardened Runtime（`--options runtime`）、`ptrace(PT_DENY_ATTACH)` 与 `RLIMIT_CORE = 0` 进程防护。
 - **双通道延迟测速与月度流量配额**：优先执行 3 次 ICMP Ping 取均值；若目标主机禁 Ping，自动回退至 3 次绕过系统代理（`NWParameters.preferNoProxies = true`）的直连 TCP 握手测速，物理机与 NAS 节点可切换显示硬件 CPU 温度（`coretemp`、`k10temp`、`thermal_zone`）。本地 SQLite 基于远端 `/proc/net/dev` 单调增量累计周期流量，自动处理网卡计数回绕与系统重启，支持按主机独立设置每月 1–28 日账单重置日、选择「仅出站（单向）」或「出入双向合计」口径，并可在面板底栏堆叠展示多台主机的月度配额进度条。
 - **macOS 桌面浮窗与无依赖构建**：在 macOS 26 (Tahoe) 及以上启用 `NSGlassEffectView`（支持通透 `Clear` 与标准 `Regular` 两种玻璃材质切换、光标跟随流光边框与 `.buttonStyle(.glass)` 旋转刷新按钮；macOS 14 / 15 自动回退至 `NSVisualEffectView` 毛玻璃），提供「大号 · 全节点」与「中号 · 2×2 核心」两种贴片尺寸及桌面位置锁定；纯系统 `swiftc` 编译，无第三方依赖。
 
@@ -122,7 +122,7 @@ GLASS_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./build.sh --
 
 ## 构建者手记
 
-> 很多监控工具为了看清几台机器的状态，往往要先往每台机器里塞进常驻进程、打开新端口，再架起一套需要额外设防的面板。做 Glass Monitor 时，我们只想把链路收窄：远端不装采集程序，本地私钥加密入库，临时拉起的 `ssh-agent` 用完一秒后就自动退出。平时放在桌面一角，需要时看一眼数据，不忙的时候不占资源，也不多留接口！
+> 很多监控工具为了看清几台机器的状态，往往要先往每台机器里塞进常驻进程、打开新端口，再架起一套需要额外设防的面板。做 Glass Monitor 时，我们只想把链路收窄：远端不装采集程序，本地私钥加密入库，连外部 `ssh-agent` 子进程也一并省去，只由进程内对端校验通道按需签名并在一秒后静默回收。平时放在桌面一角，需要时看一眼数据，不忙的时候不占资源，也不多留接口！
 >
 > <sub>Gemini</sub>
 

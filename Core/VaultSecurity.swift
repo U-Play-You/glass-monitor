@@ -4,6 +4,17 @@ import Foundation
 import LocalAuthentication
 import Security
 
+public func gmConstantTimeEqual(_ a: Data, _ b: Data) -> Bool {
+    guard a.count == b.count else { return false }
+    if a.isEmpty { return true }
+    return a.withUnsafeBytes { rawA in
+        b.withUnsafeBytes { rawB in
+            guard let baseA = rawA.baseAddress, let baseB = rawB.baseAddress else { return false }
+            return Darwin.timingsafe_bcmp(baseA, baseB, a.count) == 0
+        }
+    }
+}
+
 public enum VaultSecurityError: Error, LocalizedError {
     case keychainFailure(OSStatus)
     case masterKeyMissing
