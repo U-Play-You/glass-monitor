@@ -51,7 +51,7 @@
 | **从 `~/.ssh` 导入方式** | 只读解析主机与指纹，由安全隔区生成独立 P-384 硬件密钥，不复制本地软件私钥 | 只读解析主机与指纹，将既有软件私钥经 `AES-256-GCM` 加密保存至本地 SQLite |
 | **远端服务器改动** | 不落盘 `.sh` 脚本，需在 `~/.ssh/authorized_keys` 已有公钥下方空一行追加内联 `command="/bin/sh -c 'head ...'",restrict` 只读公钥，不影响原有登录公钥 | 不修改远端 `~/.ssh/authorized_keys` |
 | **主密钥与私钥存储** | Apple Silicon 安全隔区硬件封装（macOS 26+ `ML-KEM-1024 + P-256` / `master-key.se`）与芯片内 P-384 签名 | macOS Keychain 256-bit 主密钥 + SQLite `AES-256-GCM` 软件私钥库 |
-| **本地 Agent 隔离** | 进程内 `LOCAL_PEERPID` 与父进程链内核校验，无外部 `ssh-agent` 子进程，仅放行本应用直属 `/usr/bin/ssh`，配合 Hardened Runtime 与 `PT_DENY_ATTACH` | 按需拉起私有 `/usr/bin/ssh-agent -D`，握手结束 1 秒后自动销毁 |
+| **本地 Agent 隔离** | 进程内 `LOCAL_PEERPID` 与父进程链内核校验，无外部 `ssh-agent` 子进程，仅放行本应用直属 `/usr/bin/ssh`，配合 Hardened Runtime 与 `PT_DENY_ATTACH`（安全隔区芯片内签名） | 同级进程内 `LOCAL_PEERPID` 与父进程链内核校验，无外部 `ssh-agent` 子进程，仅放行本应用直属 `/usr/bin/ssh`，配合 Hardened Runtime 与 `PT_DENY_ATTACH`（进程内多算法签名，握手结束 1 秒后销毁套接字并清空内存私钥） |
 | **硬件要求** | 配备安全隔区的 Apple Silicon Mac（macOS 14.0+，推荐 macOS 26+） | Apple Silicon 与 Intel Mac 通用（macOS 14.0+） |
 
 ---
