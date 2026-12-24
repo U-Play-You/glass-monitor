@@ -19,12 +19,14 @@ TARGET="${ARCH}-apple-macos14.0"
 
 RELEASE_MODE=0
 DEBUG_MODE=0
+UNIVERSAL_MODE=0
 DO_INSTALL=0
 INSTALL_ONLY=0
 for arg in "$@"; do
   case "$arg" in
     --release) RELEASE_MODE=1 ;;
     --debug) DEBUG_MODE=1 ;;
+    --universal) UNIVERSAL_MODE=1 ;;
     --install) DO_INSTALL=1 ;;
     --install-only) DO_INSTALL=1; INSTALL_ONLY=1 ;;
     *) echo "Unknown option: $arg" >&2; exit 2 ;;
@@ -43,10 +45,18 @@ export TMPDIR="$BUILD_DIR/tmp"
 
 /bin/cp "$ROOT_DIR/Resources/App-Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 if [[ -n "${GLASS_BUNDLE_VERSION:-}" ]]; then
-  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${GLASS_BUNDLE_VERSION}" "$APP_BUNDLE/Contents/Info.plist"
+  if [[ ! "${GLASS_BUNDLE_VERSION}" =~ ^[0-9A-Za-z._-]+$ ]]; then
+    echo "ERROR: Invalid GLASS_BUNDLE_VERSION '${GLASS_BUNDLE_VERSION}'" >&2
+    exit 1
+  fi
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '${GLASS_BUNDLE_VERSION}'" "$APP_BUNDLE/Contents/Info.plist"
 fi
 if [[ -n "${GLASS_BUILD_NUMBER:-}" ]]; then
-  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GLASS_BUILD_NUMBER}" "$APP_BUNDLE/Contents/Info.plist"
+  if [[ ! "${GLASS_BUILD_NUMBER}" =~ ^[0-9A-Za-z._-]+$ ]]; then
+    echo "ERROR: Invalid GLASS_BUILD_NUMBER '${GLASS_BUILD_NUMBER}'" >&2
+    exit 1
+  fi
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion '${GLASS_BUILD_NUMBER}'" "$APP_BUNDLE/Contents/Info.plist"
 fi
 if [[ -f "$ROOT_DIR/Resources/AppIcon.icns" ]]; then
   /bin/cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
@@ -68,24 +78,66 @@ if [[ "$DEBUG_MODE" -eq 1 ]]; then
   SWIFTC_OPT_FLAGS=(-Onone -g -DDEBUG)
 fi
 
-echo "==> Compiling ${APP_NAME} (Classic Edition, debug=${DEBUG_MODE})..."
-/usr/bin/swiftc \
-  -parse-as-library \
-  -target "$TARGET" \
-  -sdk "$SDKROOT" \
-  -module-cache-path "$BUILD_DIR/ModuleCache" \
-  -module-name "$APP_NAME" \
-  "${SWIFTC_OPT_FLAGS[@]}" \
-  "${SOURCES[@]}" \
-  -lsqlite3 \
-  -framework SwiftUI \
-  -framework AppKit \
-  -framework Foundation \
-  -framework Network \
-  -framework Security \
-  -framework CryptoKit \
-  -framework LocalAuthentication \
-  -o "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
+if [[ "$UNIVERSAL_MODE" -eq 1 ]]; then
+  echo "==> Compiling ${APP_NAME} Universal Binary (arm64 + x86_64, Classic Edition, debug=${DEBUG_MODE})..."
+  /bin/mkdir -p "$BUILD_DIR/ModuleCache-arm64" "$BUILD_DIR/ModuleCache-x86_64"
+  /usr/bin/swiftc \
+    -parse-as-library \
+    -target "arm64-apple-macos14.0" \
+    -sdk "$SDKROOT" \
+    -module-cache-path "$BUILD_DIR/ModuleCache-arm64" \
+    -module-name "$APP_NAME" \
+    "${SWIFTC_OPT_FLAGS[@]}" \
+    "${SOURCES[@]}" \
+    -lsqlite3 \
+    -framework SwiftUI \
+    -framework AppKit \
+    -framework Foundation \
+    -framework Network \
+    -framework Security \
+    -framework CryptoKit \
+    -framework LocalAuthentication \
+    -o "$BUILD_DIR/${APP_NAME}-arm64"
+  /usr/bin/swiftc \
+    -parse-as-library \
+    -target "x86_64-apple-macos14.0" \
+    -sdk "$SDKROOT" \
+    -module-cache-path "$BUILD_DIR/ModuleCache-x86_64" \
+    -module-name "$APP_NAME" \
+    "${SWIFTC_OPT_FLAGS[@]}" \
+    "${SOURCES[@]}" \
+    -lsqlite3 \
+    -framework SwiftUI \
+    -framework AppKit \
+    -framework Foundation \
+    -framework Network \
+    -framework Security \
+    -framework CryptoKit \
+    -framework LocalAuthentication \
+    -o "$BUILD_DIR/${APP_NAME}-x86_64"
+  /usr/bin/lipo -create -output "$APP_BUNDLE/Contents/MacOS/${APP_NAME}" \
+    "$BUILD_DIR/${APP_NAME}-arm64" "$BUILD_DIR/${APP_NAME}-x86_64"
+  /bin/rm -f "$BUILD_DIR/${APP_NAME}-arm64" "$BUILD_DIR/${APP_NAME}-x86_64"
+else
+  echo "==> Compiling ${APP_NAME} (Classic Edition, debug=${DEBUG_MODE})..."
+  /usr/bin/swiftc \
+    -parse-as-library \
+    -target "$TARGET" \
+    -sdk "$SDKROOT" \
+    -module-cache-path "$BUILD_DIR/ModuleCache" \
+    -module-name "$APP_NAME" \
+    "${SWIFTC_OPT_FLAGS[@]}" \
+    "${SOURCES[@]}" \
+    -lsqlite3 \
+    -framework SwiftUI \
+    -framework AppKit \
+    -framework Foundation \
+    -framework Network \
+    -framework Security \
+    -framework CryptoKit \
+    -framework LocalAuthentication \
+    -o "$APP_BUNDLE/Contents/MacOS/${APP_NAME}"
+fi
 
 SIGN_IDENTITY="${GLASS_SIGN_IDENTITY:-}"
 

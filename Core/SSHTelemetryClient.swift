@@ -75,9 +75,13 @@ public final class SSHTelemetryClient: @unchecked Sendable {
             knownHostsResult = .failure(error)
         }
 
+        let verifiedFPs = try? knownHostsResult.get().verifiedFingerprints
         let managedConfigResult: Result<URL, Error>
         do {
-            managedConfigResult = .success(try MonitorDatabase.shared.writeManagedSSHConfigFile(for: activeServers))
+            managedConfigResult = .success(try MonitorDatabase.shared.writeManagedSSHConfigFile(
+                for: activeServers,
+                verifiedFingerprints: verifiedFPs
+            ))
         } catch {
             managedConfigResult = .failure(error)
         }
@@ -124,7 +128,7 @@ public final class SSHTelemetryClient: @unchecked Sendable {
     /// Independent read-only connection test: never records metrics,
     /// and cleans up any temporarily loaded key that isn't referenced by an enabled server (R-03).
     public func testConnection(server: ServerConfig, settings: AppSettings) async -> SSHProbeResult {
-        let agentActivity = PrivateSSHAgent.shared.beginActivity()
+        let agentActivity = PrivateSSHAgent.shared.beginActivity(pinnedKeyId: server.managedKeyId)
         defer {
             agentActivity.release()
             let activeKeyIds = Set(
@@ -152,12 +156,17 @@ public final class SSHTelemetryClient: @unchecked Sendable {
             knownHostsResult = .failure(error)
         }
 
+        let verifiedFPs = try? knownHostsResult.get().verifiedFingerprints
         let tempCfgURL = SecureFS.agentRuntimeDirectory
             .appendingPathComponent("test-sshcfg-\(VaultCrypto.shortHexHash(UUID().uuidString, bytes: 4))")
         defer { try? FileManager.default.removeItem(at: tempCfgURL) }
         let managedConfigResult: Result<URL, Error>
         do {
-            managedConfigResult = .success(try MonitorDatabase.shared.writeManagedSSHConfigFile(for: [server], to: tempCfgURL))
+            managedConfigResult = .success(try MonitorDatabase.shared.writeManagedSSHConfigFile(
+                for: [server],
+                to: tempCfgURL,
+                verifiedFingerprints: verifiedFPs
+            ))
         } catch {
             managedConfigResult = .failure(error)
         }
@@ -571,9 +580,10 @@ public final class SSHTelemetryClient: @unchecked Sendable {
             guard SSHInputValidator.isSafeHostOrAlias(host),
                   (1...65535).contains(port),
                   SSHInputValidator.isSafeKeyType(keyType),
+                  SSHInputValidator.isSupportedHostKeyType(keyType),
                   SSHInputValidator.isSafePublicKeyBase64(pubB64),
                   let sha = VaultCrypto.sshFingerprintSHA256(publicKeyLine: "\(keyType) \(pubB64)") else {
-                throw MonitorDBError.integrityCheckFailed("TOFU 记录包含非法主机或公钥格式")
+                throw MonitorDBError.integrityCheckFailed("TOFU 记录包含非法或不受支持的主机公钥格式")
             }
 
             let fp = TrustedHostFingerprint(

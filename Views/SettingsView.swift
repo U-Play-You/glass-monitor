@@ -44,6 +44,8 @@ public final class SettingsEditorViewModel: ObservableObject {
     public var isWindowVisible: Bool = false
     public var isAuthenticatingBiometrics: Bool { activeAuthContext != nil }
     public var onBringWindowToFront: (() -> Void)?
+    public var onServersMutatedInPlace: (([ServerConfig]) -> Void)?
+    public var onTrafficReset: (() -> Void)?
 
     private var scannedTrustRevision: Int?
     private var activeAuthContext: LAContext?
@@ -191,7 +193,7 @@ public final class SettingsEditorViewModel: ObservableObject {
                 added += 1
             }
         }
-        let candidateFPs = pickedItems.compactMap(\.detectedFingerprint)
+        let candidateFPs = pickedItems.flatMap(\.detectedFingerprints)
         isBusy = true
         statusMessage = "正在导入所选主机、迁移私钥与 known_hosts 指纹..."
         let snapshotServers = merged
@@ -240,7 +242,7 @@ public final class SettingsEditorViewModel: ObservableObject {
                 parts.append("加密迁移 \(newlyImportedKeys) 把私钥并关联 \(linkedServers) 台")
             }
             if importedFPs > 0 {
-                parts.append("从 known_hosts 导入 \(importedFPs) 条 RSA 指纹")
+                parts.append("从 known_hosts 导入 \(importedFPs) 条主机指纹")
             }
             if let fpErr = fpError {
                 parts.append("指纹导入失败（\(fpErr)）")
@@ -297,7 +299,7 @@ public final class SettingsEditorViewModel: ObservableObject {
         let server = servers[idx]
         let isolate = settings.isolateSSHConfig
         isBusy = true
-        statusMessage = "正在解析并扫描 \(server.sshHost) 的 ssh-rsa 主机指纹..."
+        statusMessage = "正在解析并扫描 \(server.sshHost) 的主机公钥指纹..."
         Task { [weak self] in
             guard let self else { return }
             let ep = await SSHTelemetryClient.shared.resolveEndpoint(for: server, isolateSSHConfig: isolate)
@@ -583,6 +585,7 @@ public final class SettingsEditorViewModel: ObservableObject {
                     self.servers[i].managedKeyId = nil
                 }
                 self.managedKeys = MonitorDatabase.shared.listManagedKeys()
+                self.onServersMutatedInPlace?(MonitorDatabase.shared.loadServers())
                 self.statusMessage = "已确认从加密数据库与进程内 SSH Agent 中撤销私钥「\(key.name)」"
             } catch {
                 self.managedKeys = MonitorDatabase.shared.listManagedKeys()
@@ -672,7 +675,7 @@ public final class SettingsEditorViewModel: ObservableObject {
             return
         }
         isBusy = true
-        statusMessage = "正在扫描 \(host):\(port) 的 ssh-rsa 公钥指纹..."
+        statusMessage = "正在扫描 \(host):\(port) 的主机公钥指纹..."
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -714,13 +717,13 @@ public final class SettingsEditorViewModel: ObservableObject {
             let fpText = diffs.first?.candidate.fingerprintSHA256 ?? ""
             self.scannedDiffs = []
             self.scannedTrustRevision = nil
-            self.statusMessage = "✅ 指纹已存在：该主机 ssh-rsa 指纹已人工核对并信任（\(fpText)），无需重复添加"
+            self.statusMessage = "✅ 指纹已存在：该主机全部 \(diffs.count) 条公钥指纹已人工核对并信任（\(fpText)），无需重复添加"
         } else if !diffs.isEmpty && diffs.allSatisfy({ $0.existingMatch != nil && !$0.isKeyChanged }) {
             self.scannedDiffs = diffs
             self.statusMessage = "该指纹此前通过 TOFU 记录，可核对 SHA256 后点击信任入库升级为人工核对"
         } else {
             self.scannedDiffs = diffs
-            self.statusMessage = "扫描到 \(diffs.count) 条 ssh-rsa 指纹，请通过独立渠道核对 SHA256 后点击信任入库"
+            self.statusMessage = "扫描到 \(diffs.count) 条主机公钥指纹（Ed25519 / ECDSA / RSA），请核对 SHA256 后点击信任入库"
         }
     }
 
@@ -792,6 +795,7 @@ public final class SettingsEditorViewModel: ObservableObject {
     public func resetTraffic(serverId: String? = nil) {
         do {
             try MonitorDatabase.shared.resetTraffic(serverId: serverId)
+            onTrafficReset?()
             statusMessage = serverId == nil ? "已清空所有主机的流量采样记录" : "已清空当前主机的流量采样记录"
         } catch {
             statusMessage = "清空流量记录失败：\(error.localizedDescription)"
@@ -1068,7 +1072,7 @@ public struct SettingsRootView: View {
                         Text("主机连接配置")
                             .font(.system(size: 13.5, weight: .semibold))
                         Spacer()
-                        Button("扫描 RSA 指纹") { editor.scanFingerprintForSelectedServer() }
+                        Button("扫描主机指纹") { editor.scanFingerprintForSelectedServer() }
                             .disabled(editor.isBusy)
                             .controlSize(.small)
 
@@ -1329,7 +1333,7 @@ public struct SettingsRootView: View {
                             .textFieldStyle(.roundedBorder)
                             .font(.system(.body, design: .monospaced))
                             .frame(width: 72)
-                        Button("扫描 RSA 指纹") { editor.scanManualHostFingerprint() }
+                        Button("扫描主机指纹") { editor.scanManualHostFingerprint() }
                             .disabled(editor.isBusy)
                             .controlSize(.small)
                     }
@@ -1513,7 +1517,8 @@ public struct OnboardingHostItem: Identifiable, Sendable {
     public var id: String { server.id }
     public let server: ServerConfig
     public let detectedKeyName: String?
-    public let detectedFingerprint: TrustedHostFingerprint?
+    public let detectedFingerprints: [TrustedHostFingerprint]
+    public var detectedFingerprint: TrustedHostFingerprint? { detectedFingerprints.first }
     public let alreadyExists: Bool
     public var selected: Bool
 }
@@ -1553,7 +1558,7 @@ public final class OnboardingImportViewModel: ObservableObject, Identifiable {
             return OnboardingHostItem(
                 server: c.server,
                 detectedKeyName: c.detectedKeyName,
-                detectedFingerprint: c.detectedFingerprint,
+                detectedFingerprints: c.detectedFingerprints,
                 alreadyExists: exists,
                 selected: !exists && !isGitHost
             )
@@ -1669,12 +1674,12 @@ public struct OnboardingImportView: View {
                             Spacer()
 
                             HStack(spacing: 6) {
-                                if item.detectedFingerprint != nil {
+                                if let fp = item.detectedFingerprint {
                                     HStack(spacing: 3) {
                                         Image(systemName: "checkmark.shield.fill")
                                             .font(.system(size: 10))
                                             .foregroundStyle(.green)
-                                        Text("RSA")
+                                        Text(SSHInputValidator.shortHostKeyBadge(for: fp.keyType))
                                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                                             .foregroundStyle(.secondary)
                                     }
@@ -1723,7 +1728,7 @@ public struct OnboardingImportView: View {
                     .disabled(vm.isBusy)
 
                 Toggle(isOn: $vm.importKnownHostsFingerprints) {
-                    Text(verbatim: "默认从 ~/.ssh/known_hosts 导入所选主机的 ssh-rsa 主机指纹（HMAC 校验保护）")
+                    Text(verbatim: "默认从 ~/.ssh/known_hosts 导入所选主机的公钥指纹（Ed25519 / ECDSA / RSA，HMAC 校验保护）")
                 }
                 .font(.system(size: 12))
                 .disabled(vm.isBusy)

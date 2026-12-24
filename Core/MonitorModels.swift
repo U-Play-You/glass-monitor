@@ -139,6 +139,7 @@ public struct ManagedSSHKey: Identifiable, Equatable, Sendable {
     public let keyType: String
     public let publicKey: String
     public let fingerprintSHA256: String
+    public let isHardwareSE: Bool
     public let createdAt: Date
 
     public init(
@@ -147,6 +148,7 @@ public struct ManagedSSHKey: Identifiable, Equatable, Sendable {
         keyType: String,
         publicKey: String,
         fingerprintSHA256: String,
+        isHardwareSE: Bool = false,
         createdAt: Date
     ) {
         self.id = id
@@ -154,6 +156,7 @@ public struct ManagedSSHKey: Identifiable, Equatable, Sendable {
         self.keyType = keyType
         self.publicKey = publicKey
         self.fingerprintSHA256 = fingerprintSHA256
+        self.isHardwareSE = isHardwareSE
         self.createdAt = createdAt
     }
 }
@@ -211,7 +214,7 @@ public struct TrustedHostFingerprint: Identifiable, Equatable, Sendable {
 }
 
 public struct ScannedFingerprintDiff: Identifiable, Equatable, Sendable {
-    public var id: String { "\(candidate.host):\(candidate.port):\(candidate.keyType)" }
+    public var id: String { "\(candidate.host):\(candidate.port):\(candidate.isHostKeyAlias ? "alias" : "host"):\(candidate.keyType)" }
     public let candidate: TrustedHostFingerprint
     public let existingMatch: TrustedHostFingerprint?
     /// True when an existing trusted key for the same (host, port, keyType) has a DIFFERENT public key (possible MITM or host reinstall!)
@@ -394,9 +397,50 @@ public enum SSHInputValidator {
         }
     }
 
+    public static let supportedHostKeyTypes: [String] = [
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "ssh-rsa",
+    ]
+
+    public static func isSupportedHostKeyType(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return supportedHostKeyTypes.contains(s)
+    }
+
+    public static func hostKeyTypePriority(_ keyType: String) -> Int {
+        supportedHostKeyTypes.firstIndex(of: keyType) ?? Int.max
+    }
+
+    public static func hostKeyAlgorithms(forKeyTypes keyTypes: Set<String>) -> String {
+        var algs: [String] = []
+        if keyTypes.contains("ssh-ed25519") { algs.append("ssh-ed25519") }
+        if keyTypes.contains("ecdsa-sha2-nistp256") { algs.append("ecdsa-sha2-nistp256") }
+        if keyTypes.contains("ecdsa-sha2-nistp384") { algs.append("ecdsa-sha2-nistp384") }
+        if keyTypes.contains("ecdsa-sha2-nistp521") { algs.append("ecdsa-sha2-nistp521") }
+        if keyTypes.contains("ssh-rsa") {
+            algs.append("rsa-sha2-512")
+            algs.append("rsa-sha2-256")
+        }
+        return algs.isEmpty
+            ? "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256"
+            : algs.joined(separator: ",")
+    }
+
+    public static func shortHostKeyBadge(for keyType: String) -> String {
+        switch keyType {
+        case "ssh-ed25519": return "Ed25519"
+        case "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521": return "ECDSA"
+        case "ssh-rsa": return "RSA"
+        default: return keyType
+        }
+    }
+
     public static func isSafeKeyType(_ raw: String) -> Bool {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !s.isEmpty, s.count <= 64 else { return false }
+        guard !s.isEmpty, s == raw, s.count <= 64 else { return false }
         return s.allSatisfy { ch in
             ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-" || ch == "@" || ch == ".")
         }
@@ -404,7 +448,10 @@ public enum SSHInputValidator {
 
     public static func isSafePublicKeyBase64(_ raw: String) -> Bool {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard s.count >= 32, s.count <= 8192 else { return false }
+        guard s == raw, s.count >= 32, s.count <= 8192 else { return false }
+        guard s.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "+" || $0 == "/" || $0 == "=") }) else {
+            return false
+        }
         return Data(base64Encoded: s) != nil
     }
 }
