@@ -44,10 +44,18 @@ export TMPDIR="$BUILD_DIR/tmp"
 
 /bin/cp "$ROOT_DIR/Resources/App-Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 if [[ -n "${GLASS_BUNDLE_VERSION:-}" ]]; then
-  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${GLASS_BUNDLE_VERSION}" "$APP_BUNDLE/Contents/Info.plist"
+  if [[ ! "${GLASS_BUNDLE_VERSION}" =~ ^[0-9A-Za-z._-]+$ ]]; then
+    echo "ERROR: Invalid GLASS_BUNDLE_VERSION '${GLASS_BUNDLE_VERSION}'" >&2
+    exit 1
+  fi
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString '${GLASS_BUNDLE_VERSION}'" "$APP_BUNDLE/Contents/Info.plist"
 fi
 if [[ -n "${GLASS_BUILD_NUMBER:-}" ]]; then
-  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GLASS_BUILD_NUMBER}" "$APP_BUNDLE/Contents/Info.plist"
+  if [[ ! "${GLASS_BUILD_NUMBER}" =~ ^[0-9A-Za-z._-]+$ ]]; then
+    echo "ERROR: Invalid GLASS_BUILD_NUMBER '${GLASS_BUILD_NUMBER}'" >&2
+    exit 1
+  fi
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion '${GLASS_BUILD_NUMBER}'" "$APP_BUNDLE/Contents/Info.plist"
 fi
 if [[ -f "$ROOT_DIR/Resources/AppIcon.icns" ]]; then
   /bin/cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"

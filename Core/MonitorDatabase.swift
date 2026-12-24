@@ -33,7 +33,9 @@ public enum MonitorDBError: Error, LocalizedError {
 public final class MonitorDatabase: @unchecked Sendable {
     public static let shared = MonitorDatabase()
 
-    private static let currentSchemaVersion: Int32 = 5
+    private static let currentSchemaVersion: Int32 = 6
+    private static let isHardwareSEEdition: Bool = true
+    private static let activeMACBackend: String = "se"
     private let lock = NSLock()
     private var db: OpaquePointer?
     public private(set) var initError: String?
@@ -122,6 +124,9 @@ public final class MonitorDatabase: @unchecked Sendable {
                 if existingVersion < 5 {
                     try migrateToV5On(handle)
                 }
+                if existingVersion < 6 {
+                    try migrateToV6On(handle)
+                }
                 try execOn(handle, "PRAGMA user_version = \(Self.currentSchemaVersion);")
             }
 
@@ -158,10 +163,11 @@ public final class MonitorDatabase: @unchecked Sendable {
             public_key TEXT NOT NULL,
             fingerprint_sha256 TEXT NOT NULL,
             trust_origin TEXT NOT NULL DEFAULT 'manualVerified',
+            mac_backend TEXT NOT NULL DEFAULT 'se',
             row_mac BLOB NOT NULL,
             trusted_at REAL NOT NULL,
             last_verified_at REAL NOT NULL,
-            UNIQUE(host, port, is_host_key_alias, key_type)
+            UNIQUE(host, port, is_host_key_alias, key_type, mac_backend)
         );
 
         CREATE TABLE IF NOT EXISTS servers (
@@ -267,6 +273,39 @@ public final class MonitorDatabase: @unchecked Sendable {
         try execOn(handle, "DELETE FROM app_settings WHERE key IN ('useControlMaster', 'seZeroPersistDefaultApplied');")
     }
 
+    private func migrateToV6On(_ handle: OpaquePointer) throws {
+        let fpCols = try tableColumnsOn(handle, table: "host_fingerprints")
+        if !fpCols.contains("mac_backend") {
+            let backend = Self.activeMACBackend
+            try execOn(handle, """
+            CREATE TABLE host_fingerprints_v6 (
+                id TEXT PRIMARY KEY,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                is_host_key_alias INTEGER NOT NULL DEFAULT 0,
+                key_type TEXT NOT NULL,
+                public_key TEXT NOT NULL,
+                fingerprint_sha256 TEXT NOT NULL,
+                trust_origin TEXT NOT NULL DEFAULT 'manualVerified',
+                mac_backend TEXT NOT NULL DEFAULT '\(backend)',
+                row_mac BLOB NOT NULL,
+                trusted_at REAL NOT NULL,
+                last_verified_at REAL NOT NULL,
+                UNIQUE(host, port, is_host_key_alias, key_type, mac_backend)
+            );
+            INSERT INTO host_fingerprints_v6(
+                id, host, port, is_host_key_alias, key_type, public_key, fingerprint_sha256,
+                trust_origin, mac_backend, row_mac, trusted_at, last_verified_at
+            )
+            SELECT id, host, port, is_host_key_alias, key_type, public_key, fingerprint_sha256,
+                   trust_origin, '\(backend)', row_mac, trusted_at, last_verified_at
+            FROM host_fingerprints;
+            DROP TABLE host_fingerprints;
+            ALTER TABLE host_fingerprints_v6 RENAME TO host_fingerprints;
+            """)
+        }
+    }
+
     private func tableColumnsOn(_ handle: OpaquePointer, table: String) throws -> Set<String> {
         var cols: Set<String> = []
         var stmt: OpaquePointer?
@@ -319,8 +358,9 @@ public final class MonitorDatabase: @unchecked Sendable {
 
     private func hasAnyVaultRecordsLocked() throws -> Bool {
         let db = try requireDBLocked()
-        let kCount = try querySingleIntOn(db, "SELECT COUNT(*) FROM ssh_keys;")
-        let fCount = try querySingleIntOn(db, "SELECT COUNT(*) FROM host_fingerprints;")
+        let seFlag = Self.isHardwareSEEdition ? 1 : 0
+        let kCount = try querySingleIntOn(db, "SELECT COUNT(*) FROM ssh_keys WHERE is_hardware_se = \(seFlag);")
+        let fCount = try querySingleIntOn(db, "SELECT COUNT(*) FROM host_fingerprints WHERE mac_backend = '\(Self.activeMACBackend)';")
         return (kCount + fCount) > 0
     }
 
@@ -388,14 +428,58 @@ public final class MonitorDatabase: @unchecked Sendable {
     /// so runtime SSH never depends on or inherits user `~/.ssh/config`.
     public func writeManagedSSHConfigFile(
         for customServers: [ServerConfig]? = nil,
-        to customURL: URL? = nil
+        to customURL: URL? = nil,
+        verifiedFingerprints: [TrustedHostFingerprint]? = nil
     ) throws -> URL {
         let list = customServers ?? loadServers()
+        let fps = verifiedFingerprints ?? ((try? listVerifiedHostFingerprints()) ?? [])
         let targetURL = customURL ?? managedSSHConfigURL
         var lines: [String] = [
             "# Managed by Glass Monitor (generated strictly from local SQLite database)",
             "# Never inherits ~/.ssh/config; unsafe directives are prohibited.",
             "",
+        ]
+
+        var seenAliases: Set<String> = []
+        for srv in list {
+            let hostAlias = srv.managedHostAlias
+            guard seenAliases.insert(hostAlias).inserted else { continue }
+            let hostname = srv.effectiveHostname
+            guard SSHInputValidator.isSafeHostOrAlias(hostname) else { continue }
+            let port = (srv.port.map { (1...65535).contains($0) ? $0 : 22 }) ?? 22
+            let cleanHKA: String? = {
+                guard let hka = srv.hostKeyAlias?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !hka.isEmpty,
+                      SSHInputValidator.isSafeHostOrAlias(hka) else { return nil }
+                return hka
+            }()
+            let isAlias = (cleanHKA != nil)
+            let lookupTarget = cleanHKA ?? hostname
+            let matchedKeyTypes = Set(
+                fps.filter { fp in
+                    if isAlias {
+                        return fp.host == lookupTarget && (fp.isHostKeyAlias || fp.port == 22)
+                    }
+                    return fp.host == lookupTarget && fp.port == port && !fp.isHostKeyAlias
+                }.map(\.keyType)
+            )
+
+            lines.append("Host \(hostAlias)")
+            lines.append("    HostName \(hostname)")
+            lines.append("    Port \(port)")
+            if let user = srv.username?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !user.isEmpty,
+               SSHInputValidator.isSafeUsername(user) {
+                lines.append("    User \(user)")
+            }
+            if let hka = cleanHKA {
+                lines.append("    HostKeyAlias \(hka)")
+            }
+            lines.append("    HostKeyAlgorithms \(SSHInputValidator.hostKeyAlgorithms(forKeyTypes: matchedKeyTypes))")
+            lines.append("")
+        }
+
+        lines.append(contentsOf: [
             "Host *",
             "    BatchMode yes",
             "    ForwardAgent no",
@@ -409,34 +493,10 @@ public final class MonitorDatabase: @unchecked Sendable {
             "    GlobalKnownHostsFile /dev/null",
             "    ControlMaster no",
             "    ControlPath none",
-            "    HostKeyAlgorithms rsa-sha2-512,rsa-sha2-256",
+            "    HostKeyAlgorithms \(SSHInputValidator.hostKeyAlgorithms(forKeyTypes: []))",
             "    LogLevel ERROR",
             "",
-        ]
-
-        var seenAliases: Set<String> = []
-        for srv in list {
-            let hostAlias = srv.managedHostAlias
-            guard seenAliases.insert(hostAlias).inserted else { continue }
-            let hostname = srv.effectiveHostname
-            guard SSHInputValidator.isSafeHostOrAlias(hostname) else { continue }
-            let port = (srv.port.map { (1...65535).contains($0) ? $0 : 22 }) ?? 22
-
-            lines.append("Host \(hostAlias)")
-            lines.append("    HostName \(hostname)")
-            lines.append("    Port \(port)")
-            if let user = srv.username?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !user.isEmpty,
-               SSHInputValidator.isSafeUsername(user) {
-                lines.append("    User \(user)")
-            }
-            if let hka = srv.hostKeyAlias?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !hka.isEmpty,
-               SSHInputValidator.isSafeHostOrAlias(hka) {
-                lines.append("    HostKeyAlias \(hka)")
-            }
-            lines.append("")
-        }
+        ])
 
         let content = lines.joined(separator: "\n")
         try SecureFS.ensurePrivateDirectory(targetURL.deletingLastPathComponent(), excludeFromBackup: true)
@@ -511,11 +571,15 @@ public final class MonitorDatabase: @unchecked Sendable {
         lock.withLock {
             guard let db else { return [] }
             var list: [ServerConfig] = []
+            let seFlag = Self.isHardwareSEEdition ? 1 : 0
             let sql = """
-            SELECT id, sort_order, name, ssh_host, resolved_hostname, host_key_alias, port, username,
-                   managed_key_id, identity_file, network_interface, probe_port, show_temperature,
-                   is_core, enabled, monthly_quota_gb, show_quota_ring, billing_reset_day
-            FROM servers ORDER BY sort_order ASC, name ASC;
+            SELECT s.id, s.sort_order, s.name, s.ssh_host, s.resolved_hostname, s.host_key_alias, s.port, s.username,
+                   CASE WHEN k.is_hardware_se = \(seFlag) THEN s.managed_key_id ELSE NULL END,
+                   s.identity_file, s.network_interface, s.probe_port, s.show_temperature,
+                   s.is_core, s.enabled, s.monthly_quota_gb, s.show_quota_ring, s.billing_reset_day
+            FROM servers s
+            LEFT JOIN ssh_keys k ON s.managed_key_id = k.id
+            ORDER BY s.sort_order ASC, s.name ASC;
             """
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
@@ -550,38 +614,87 @@ public final class MonitorDatabase: @unchecked Sendable {
         }
     }
 
-    private func replaceServersOn(_ db: OpaquePointer, _ servers: [ServerConfig]) throws {
-        let incomingIds = Set(servers.map(\.id))
+    public func upsertSingleServer(_ server: ServerConfig) throws {
+        try upsertServersSubset([server])
+    }
 
-        var existingIds: [String] = []
+    public func upsertServersSubset(_ subset: [ServerConfig]) throws {
+        guard !subset.isEmpty else { return }
+        try lock.withLock {
+            let db = try requireDBLocked()
+            try inTransactionOn(db) {
+                let existingMeta = try loadExistingServerTrackingMetaOn(db)
+                var maxOrder = existingMeta.values.map(\.sortOrder).max() ?? -1
+                for srv in subset {
+                    let order: Int
+                    if let old = existingMeta[srv.id] {
+                        order = srv.sortOrder >= 0 ? srv.sortOrder : old.sortOrder
+                        if old.effectiveHost != srv.effectiveHostname || old.cleanInterface != Self.normalizedInterface(srv.networkInterface) {
+                            try clearTrafficBaselineOn(db, serverId: srv.id)
+                        }
+                    } else {
+                        maxOrder += 1
+                        order = srv.sortOrder >= 0 ? srv.sortOrder : maxOrder
+                    }
+                    try upsertServerRowOn(db, server: srv, sortOrder: order)
+                }
+                try bumpTrustRevisionOn(db)
+            }
+            try protectAuxiliaryDBFilesLocked()
+        }
+        _ = try? writeManagedSSHConfigFile()
+    }
+
+    private struct ExistingServerTrackingMeta {
+        let sortOrder: Int
+        let effectiveHost: String
+        let cleanInterface: String
+    }
+
+    private static func normalizedInterface(_ raw: String?) -> String {
+        raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private func loadExistingServerTrackingMetaOn(_ db: OpaquePointer) throws -> [String: ExistingServerTrackingMeta] {
+        var meta: [String: ExistingServerTrackingMeta] = [:]
         var qStmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT id FROM servers;", -1, &qStmt, nil) == SQLITE_OK else {
+        let sql = "SELECT id, sort_order, ssh_host, resolved_hostname, network_interface FROM servers;"
+        guard sqlite3_prepare_v2(db, sql, -1, &qStmt, nil) == SQLITE_OK else {
             throw MonitorDBError.sqlFailed(String(cString: sqlite3_errmsg(db)))
         }
         defer { sqlite3_finalize(qStmt) }
         while true {
             let rc = sqlite3_step(qStmt)
             if rc == SQLITE_ROW {
-                if let id = columnText(qStmt, 0) { existingIds.append(id) }
+                guard let id = columnText(qStmt, 0),
+                      let sshHost = columnText(qStmt, 2) else { continue }
+                let order = Int(sqlite3_column_int(qStmt, 1))
+                let resolved = columnText(qStmt, 3)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let effHost = (resolved?.isEmpty == false) ? resolved! : sshHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                let iface = Self.normalizedInterface(columnText(qStmt, 4))
+                meta[id] = ExistingServerTrackingMeta(sortOrder: order, effectiveHost: effHost, cleanInterface: iface)
             } else if rc == SQLITE_DONE {
                 break
             } else {
                 throw MonitorDBError.sqlFailed(String(cString: sqlite3_errmsg(db)))
             }
         }
+        return meta
+    }
 
-        for oldId in existingIds where !incomingIds.contains(oldId) {
-            var dStmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, "DELETE FROM servers WHERE id = ?;", -1, &dStmt, nil) == SQLITE_OK else {
-                throw MonitorDBError.sqlFailed(String(cString: sqlite3_errmsg(db)))
-            }
-            defer { sqlite3_finalize(dStmt) }
-            bindText(dStmt, 1, oldId)
-            guard sqlite3_step(dStmt) == SQLITE_DONE else {
-                throw MonitorDBError.sqlFailed(String(cString: sqlite3_errmsg(db)))
-            }
+    private func clearTrafficBaselineOn(_ db: OpaquePointer, serverId: String) throws {
+        var bStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "DELETE FROM traffic_baselines WHERE server_id = ?;", -1, &bStmt, nil) == SQLITE_OK else {
+            throw MonitorDBError.sqlFailed(String(cString: sqlite3_errmsg(db)))
         }
+        defer { sqlite3_finalize(bStmt) }
+        bindText(bStmt, 1, serverId)
+        guard sqlite3_step(bStmt) == SQLITE_DONE else {
+            throw MonitorDBError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
 
+    private func upsertServerRowOn(_ db: OpaquePointer, server srv: ServerConfig, sortOrder: Int) throws {
         let upsertSQL = """
         INSERT INTO servers(
             id, sort_order, name, ssh_host, resolved_hostname, host_key_alias, port, username,
@@ -607,33 +720,56 @@ public final class MonitorDatabase: @unchecked Sendable {
             show_quota_ring=excluded.show_quota_ring,
             billing_reset_day=excluded.billing_reset_day;
         """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, upsertSQL, -1, &stmt, nil) == SQLITE_OK else {
+            throw MonitorDBError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, srv.id)
+        sqlite3_bind_int(stmt, 2, Int32(sortOrder))
+        bindText(stmt, 3, srv.name)
+        bindText(stmt, 4, srv.sshHost)
+        bindOptionalText(stmt, 5, srv.resolvedHostname)
+        bindOptionalText(stmt, 6, srv.hostKeyAlias)
+        bindOptionalInt(stmt, 7, srv.port)
+        bindOptionalText(stmt, 8, srv.username)
+        bindOptionalText(stmt, 9, srv.managedKeyId)
+        bindOptionalText(stmt, 10, srv.identityFile)
+        bindOptionalText(stmt, 11, srv.networkInterface)
+        bindOptionalInt(stmt, 12, srv.probePort)
+        sqlite3_bind_int(stmt, 13, srv.showTemperature ? 1 : 0)
+        sqlite3_bind_int(stmt, 14, srv.isCore ? 1 : 0)
+        sqlite3_bind_int(stmt, 15, srv.enabled ? 1 : 0)
+        bindOptionalDouble(stmt, 16, srv.monthlyQuotaGB)
+        sqlite3_bind_int(stmt, 17, srv.showQuotaRing ? 1 : 0)
+        sqlite3_bind_int(stmt, 18, Int32(min(max(srv.billingResetDay, 1), 28)))
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw MonitorDBError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    private func replaceServersOn(_ db: OpaquePointer, _ servers: [ServerConfig]) throws {
+        let incomingIds = Set(servers.map(\.id))
+        let existingMeta = try loadExistingServerTrackingMetaOn(db)
+
+        for oldId in existingMeta.keys where !incomingIds.contains(oldId) {
+            var dStmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "DELETE FROM servers WHERE id = ?;", -1, &dStmt, nil) == SQLITE_OK else {
+                throw MonitorDBError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(dStmt) }
+            bindText(dStmt, 1, oldId)
+            guard sqlite3_step(dStmt) == SQLITE_DONE else {
+                throw MonitorDBError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+            }
+        }
+
         for (idx, srv) in servers.enumerated() {
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, upsertSQL, -1, &stmt, nil) == SQLITE_OK else {
-                throw MonitorDBError.sqlFailed(String(cString: sqlite3_errmsg(db)))
+            if let old = existingMeta[srv.id],
+               old.effectiveHost != srv.effectiveHostname || old.cleanInterface != Self.normalizedInterface(srv.networkInterface) {
+                try clearTrafficBaselineOn(db, serverId: srv.id)
             }
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, 1, srv.id)
-            sqlite3_bind_int(stmt, 2, Int32(idx))
-            bindText(stmt, 3, srv.name)
-            bindText(stmt, 4, srv.sshHost)
-            bindOptionalText(stmt, 5, srv.resolvedHostname)
-            bindOptionalText(stmt, 6, srv.hostKeyAlias)
-            bindOptionalInt(stmt, 7, srv.port)
-            bindOptionalText(stmt, 8, srv.username)
-            bindOptionalText(stmt, 9, srv.managedKeyId)
-            bindOptionalText(stmt, 10, srv.identityFile)
-            bindOptionalText(stmt, 11, srv.networkInterface)
-            bindOptionalInt(stmt, 12, srv.probePort)
-            sqlite3_bind_int(stmt, 13, srv.showTemperature ? 1 : 0)
-            sqlite3_bind_int(stmt, 14, srv.isCore ? 1 : 0)
-            sqlite3_bind_int(stmt, 15, srv.enabled ? 1 : 0)
-            bindOptionalDouble(stmt, 16, srv.monthlyQuotaGB)
-            sqlite3_bind_int(stmt, 17, srv.showQuotaRing ? 1 : 0)
-            sqlite3_bind_int(stmt, 18, Int32(min(max(srv.billingResetDay, 1), 28)))
-            guard sqlite3_step(stmt) == SQLITE_DONE else {
-                throw MonitorDBError.sqlFailed(String(cString: sqlite3_errmsg(db)))
-            }
+            try upsertServerRowOn(db, server: srv, sortOrder: idx)
         }
     }
 
@@ -705,7 +841,8 @@ public final class MonitorDatabase: @unchecked Sendable {
         lock.withLock {
             guard let db else { return [] }
             var keys: [ManagedSSHKey] = []
-            let sql = "SELECT id, name, key_type, public_key, fingerprint_sha256, is_hardware_se, created_at FROM ssh_keys ORDER BY created_at DESC;"
+            let seFlag = Self.isHardwareSEEdition ? 1 : 0
+            let sql = "SELECT id, name, key_type, public_key, fingerprint_sha256, is_hardware_se, created_at FROM ssh_keys WHERE is_hardware_se = \(seFlag) ORDER BY created_at DESC;"
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
                 defer { sqlite3_finalize(stmt) }
@@ -862,9 +999,9 @@ public final class MonitorDatabase: @unchecked Sendable {
                 let sql = """
                 INSERT INTO host_fingerprints(
                     id, host, port, is_host_key_alias, key_type, public_key, fingerprint_sha256,
-                    trust_origin, row_mac, trusted_at, last_verified_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(host, port, is_host_key_alias, key_type) DO UPDATE SET
+                    trust_origin, mac_backend, row_mac, trusted_at, last_verified_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(host, port, is_host_key_alias, key_type, mac_backend) DO UPDATE SET
                     public_key=excluded.public_key,
                     fingerprint_sha256=excluded.fingerprint_sha256,
                     trust_origin=excluded.trust_origin,
@@ -886,11 +1023,12 @@ public final class MonitorDatabase: @unchecked Sendable {
                     bindText(stmt, 6, fp.publicKey)
                     bindText(stmt, 7, fp.fingerprintSHA256)
                     bindText(stmt, 8, fp.trustOrigin.rawValue)
+                    bindText(stmt, 9, Self.activeMACBackend)
                     _ = item.mac.withUnsafeBytes { raw in
-                        sqlite3_bind_blob(stmt, 9, raw.baseAddress, Int32(raw.count), SQLITE_TRANSIENT)
+                        sqlite3_bind_blob(stmt, 10, raw.baseAddress, Int32(raw.count), SQLITE_TRANSIENT)
                     }
-                    sqlite3_bind_double(stmt, 10, fp.trustedAt.timeIntervalSince1970)
-                    sqlite3_bind_double(stmt, 11, fp.lastVerifiedAt.timeIntervalSince1970)
+                    sqlite3_bind_double(stmt, 11, fp.trustedAt.timeIntervalSince1970)
+                    sqlite3_bind_double(stmt, 12, fp.lastVerifiedAt.timeIntervalSince1970)
                     guard sqlite3_step(stmt) == SQLITE_DONE else {
                         throw MonitorDBError.sqlFailed(String(cString: sqlite3_errmsg(db)))
                     }
@@ -899,6 +1037,7 @@ public final class MonitorDatabase: @unchecked Sendable {
             }
             try protectAuxiliaryDBFilesLocked()
         }
+        _ = try? writeManagedSSHConfigFile()
     }
 
     /// Persist a TOFU-observed host fingerprint ONLY if no existing record exists for `(host, port, is_host_key_alias, key_type)`.
@@ -937,8 +1076,8 @@ public final class MonitorDatabase: @unchecked Sendable {
                 let sql = """
                 INSERT OR IGNORE INTO host_fingerprints(
                     id, host, port, is_host_key_alias, key_type, public_key, fingerprint_sha256,
-                    trust_origin, row_mac, trusted_at, last_verified_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    trust_origin, mac_backend, row_mac, trusted_at, last_verified_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """
                 var stmt: OpaquePointer?
                 guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -953,11 +1092,12 @@ public final class MonitorDatabase: @unchecked Sendable {
                 bindText(stmt, 6, tofuFP.publicKey)
                 bindText(stmt, 7, tofuFP.fingerprintSHA256)
                 bindText(stmt, 8, tofuFP.trustOrigin.rawValue)
+                bindText(stmt, 9, Self.activeMACBackend)
                 _ = mac.withUnsafeBytes { raw in
-                    sqlite3_bind_blob(stmt, 9, raw.baseAddress, Int32(raw.count), SQLITE_TRANSIENT)
+                    sqlite3_bind_blob(stmt, 10, raw.baseAddress, Int32(raw.count), SQLITE_TRANSIENT)
                 }
-                sqlite3_bind_double(stmt, 10, tofuFP.trustedAt.timeIntervalSince1970)
-                sqlite3_bind_double(stmt, 11, tofuFP.lastVerifiedAt.timeIntervalSince1970)
+                sqlite3_bind_double(stmt, 11, tofuFP.trustedAt.timeIntervalSince1970)
+                sqlite3_bind_double(stmt, 12, tofuFP.lastVerifiedAt.timeIntervalSince1970)
                 guard sqlite3_step(stmt) == SQLITE_DONE else {
                     throw MonitorDBError.sqlFailed(String(cString: sqlite3_errmsg(db)))
                 }
@@ -967,6 +1107,7 @@ public final class MonitorDatabase: @unchecked Sendable {
             }
             try protectAuxiliaryDBFilesLocked()
         }
+        _ = try? writeManagedSSHConfigFile()
     }
 
     /// 100% fail-closed verified host fingerprint reader (R-02):
@@ -982,7 +1123,9 @@ public final class MonitorDatabase: @unchecked Sendable {
             let sql = """
             SELECT id, host, port, is_host_key_alias, key_type, public_key, fingerprint_sha256,
                    trust_origin, row_mac, trusted_at, last_verified_at
-            FROM host_fingerprints ORDER BY host ASC, port ASC, key_type ASC;
+            FROM host_fingerprints
+            WHERE mac_backend = '\(Self.activeMACBackend)'
+            ORDER BY host ASC, port ASC, key_type ASC;
             """
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -1070,6 +1213,7 @@ public final class MonitorDatabase: @unchecked Sendable {
             }
             try protectAuxiliaryDBFilesLocked()
         }
+        _ = try? writeManagedSSHConfigFile()
     }
 
     public func writeControlledKnownHostsFile(to customURL: URL? = nil) throws -> (url: URL, verifiedFingerprints: [TrustedHostFingerprint]) {

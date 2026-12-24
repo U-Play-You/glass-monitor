@@ -436,6 +436,8 @@ private final class InProcessSSHAgentServer: @unchecked Sendable {
 
     let socketPath: String
     private let listenFD: Int32
+    private let wakeReadFD: Int32
+    private let wakeWriteFD: Int32
     private let dirFD: Int32
     private let fileName: String
     private let boundDev: dev_t
@@ -443,9 +445,12 @@ private final class InProcessSSHAgentServer: @unchecked Sendable {
 
     private let stateLock = NSLock()
     private var isStopped = false
+    private var listenFDClosed = false
+    private var wakeWriteFDClosed = false
     private var identities: [LoadedSSHIdentity] = []
     private let acceptQueue = DispatchQueue(label: "com.uplayyou.glassmonitor.inproc-ssh-agent", attributes: .concurrent)
     private let connSemaphore = DispatchSemaphore(value: 24)
+    private let acceptExited = DispatchSemaphore(value: 0)
 
     init(socketPath: String) throws {
         try SecureFS.validateSocketPathLength(socketPath)
@@ -513,7 +518,10 @@ private final class InProcessSSHAgentServer: @unchecked Sendable {
         }
 
         var boundSt = stat()
-        guard fstatat(openedDirFD, baseName, &boundSt, AT_SYMLINK_NOFOLLOW) == 0,
+        let listenFlags = fcntl(fd, F_GETFL, 0)
+        guard listenFlags >= 0,
+              fcntl(fd, F_SETFL, listenFlags | O_NONBLOCK) == 0,
+              fstatat(openedDirFD, baseName, &boundSt, AT_SYMLINK_NOFOLLOW) == 0,
               (boundSt.st_mode & S_IFMT) == S_IFSOCK,
               boundSt.st_uid == getuid(),
               (boundSt.st_mode & 0o777) == 0o600,
@@ -523,9 +531,24 @@ private final class InProcessSSHAgentServer: @unchecked Sendable {
             throw PrivateSSHAgentError.agentStartFailed("socket 权限校验或 listen() 失败")
         }
 
+        var pipeFDs: [Int32] = [-1, -1]
+        guard pipe(&pipeFDs) == 0 else {
+            close(fd)
+            _ = unlinkat(openedDirFD, baseName, 0)
+            throw PrivateSSHAgentError.agentStartFailed("pipe() 失败 (errno \(errno))")
+        }
+        _ = fcntl(pipeFDs[0], F_SETFD, FD_CLOEXEC)
+        _ = fcntl(pipeFDs[1], F_SETFD, FD_CLOEXEC)
+        let rFlags = fcntl(pipeFDs[0], F_GETFL, 0)
+        if rFlags >= 0 { _ = fcntl(pipeFDs[0], F_SETFL, rFlags | O_NONBLOCK) }
+        let wFlags = fcntl(pipeFDs[1], F_GETFL, 0)
+        if wFlags >= 0 { _ = fcntl(pipeFDs[1], F_SETFL, wFlags | O_NONBLOCK) }
+
         keepDirFD = true
         self.socketPath = socketPath
         self.listenFD = fd
+        self.wakeReadFD = pipeFDs[0]
+        self.wakeWriteFD = pipeFDs[1]
         self.dirFD = openedDirFD
         self.fileName = baseName
         self.boundDev = boundSt.st_dev
@@ -547,6 +570,30 @@ private final class InProcessSSHAgentServer: @unchecked Sendable {
         }
     }
 
+    private func closeListenFDOnce() {
+        let shouldClose: Bool = stateLock.withLock {
+            if listenFDClosed { return false }
+            listenFDClosed = true
+            return true
+        }
+        if shouldClose {
+            close(listenFD)
+        }
+    }
+
+    private func signalAndCloseWakeWriteFDOnce() {
+        let shouldClose: Bool = stateLock.withLock {
+            if wakeWriteFDClosed { return false }
+            wakeWriteFDClosed = true
+            return true
+        }
+        if shouldClose {
+            var wakeByte: UInt8 = 1
+            _ = Darwin.write(wakeWriteFD, &wakeByte, 1)
+            close(wakeWriteFD)
+        }
+    }
+
     func stop() {
         let shouldClose: Bool = stateLock.withLock {
             if isStopped { return false }
@@ -555,8 +602,7 @@ private final class InProcessSSHAgentServer: @unchecked Sendable {
             return true
         }
         guard shouldClose else { return }
-        _ = Darwin.shutdown(listenFD, SHUT_RDWR)
-        close(listenFD)
+        signalAndCloseWakeWriteFDOnce()
 
         var st = stat()
         if dirFD >= 0 {
@@ -568,28 +614,59 @@ private final class InProcessSSHAgentServer: @unchecked Sendable {
             }
             close(dirFD)
         }
+        _ = acceptExited.wait(timeout: .now() + 1.0)
+        closeListenFDOnce()
     }
 
     private func acceptLoop() {
+        defer {
+            closeListenFDOnce()
+            close(wakeReadFD)
+            acceptExited.signal()
+        }
         while true {
             if stateLock.withLock({ isStopped }) { break }
-            let clientFD = Darwin.accept(listenFD, nil, nil)
-            if clientFD < 0 {
+            var pfds = [
+                pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: wakeReadFD, events: Int16(POLLIN), revents: 0),
+            ]
+            let prc = Darwin.poll(&pfds, 2, -1)
+            if prc < 0 {
                 if errno == EINTR { continue }
                 if stateLock.withLock({ isStopped }) { break }
                 usleep(25_000)
                 continue
             }
-            var noSigPipe: Int32 = 1
-            let configured = fcntl(clientFD, F_SETFD, FD_CLOEXEC) == 0
-                && setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size)) == 0
-            guard configured, connSemaphore.wait(timeout: .now()) == .success else {
-                close(clientFD)
+            if pfds[1].revents != 0 || stateLock.withLock({ isStopped }) {
+                break
+            }
+            if (pfds[0].revents & Int16(POLLIN)) == 0 {
                 continue
             }
-            acceptQueue.async { [weak self] in
-                defer { self?.connSemaphore.signal() }
-                self?.handleClient(fd: clientFD)
+            while !stateLock.withLock({ isStopped }) {
+                let clientFD = Darwin.accept(listenFD, nil, nil)
+                if clientFD < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if stateLock.withLock({ isStopped }) {
+                    close(clientFD)
+                    break
+                }
+                let cFlags = fcntl(clientFD, F_GETFL, 0)
+                var noSigPipe: Int32 = 1
+                let configured = cFlags >= 0
+                    && fcntl(clientFD, F_SETFL, cFlags & ~O_NONBLOCK) == 0
+                    && fcntl(clientFD, F_SETFD, FD_CLOEXEC) == 0
+                    && setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size)) == 0
+                guard configured, connSemaphore.wait(timeout: .now()) == .success else {
+                    close(clientFD)
+                    continue
+                }
+                acceptQueue.async { [weak self] in
+                    defer { self?.connSemaphore.signal() }
+                    self?.handleClient(fd: clientFD)
+                }
             }
         }
     }
@@ -841,26 +918,39 @@ public final class PrivateSSHAgent: @unchecked Sendable {
     private var server: InProcessSSHAgentServer?
     private var loadedByKeyId: [String: LoadedSSHIdentity] = [:]
     private var selectorURLsByKeyId: [String: URL] = [:]
+    private var pinnedKeyCounts: [String: Int] = [:]
     private var activeActivityCount: Int = 0
     private var idleShutdownWorkItem: DispatchWorkItem?
     private let idleShutdownGraceSeconds: TimeInterval = 1.0
 
     private init() {}
 
-    public func beginActivity() -> ActivityToken {
+    public func beginActivity(pinnedKeyId: String? = nil) -> ActivityToken {
+        let cleanPin = pinnedKeyId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pin: String? = (cleanPin?.isEmpty == false) ? cleanPin : nil
         queue.sync {
             idleShutdownWorkItem?.cancel()
             idleShutdownWorkItem = nil
             activeActivityCount += 1
+            if let pin {
+                pinnedKeyCounts[pin, default: 0] += 1
+            }
         }
         return ActivityToken { [weak self] in
-            self?.endActivity()
+            self?.endActivity(pinnedKeyId: pin)
         }
     }
 
-    private func endActivity() {
+    private func endActivity(pinnedKeyId: String?) {
         queue.async { [weak self] in
             guard let self else { return }
+            if let pin = pinnedKeyId, let cur = self.pinnedKeyCounts[pin] {
+                if cur <= 1 {
+                    self.pinnedKeyCounts.removeValue(forKey: pin)
+                } else {
+                    self.pinnedKeyCounts[pin] = cur - 1
+                }
+            }
             self.activeActivityCount = max(0, self.activeActivityCount - 1)
             guard self.activeActivityCount == 0 else { return }
             self.scheduleIdleShutdownLocked()
@@ -889,8 +979,9 @@ public final class PrivateSSHAgent: @unchecked Sendable {
     @discardableResult
     public func syncActiveKeys(activeKeyIds: Set<String>) throws -> [String: String] {
         try queue.sync {
+            let effectiveIds = activeKeyIds.union(pinnedKeyCounts.keys)
             let allKeys = MonitorDatabase.shared.listManagedKeys()
-            let targetKeys = allKeys.filter { activeKeyIds.contains($0.id) }
+            let targetKeys = allKeys.filter { effectiveIds.contains($0.id) }
 
             let validIds = Set(targetKeys.map(\.id))
             for (oldId, url) in selectorURLsByKeyId where !validIds.contains(oldId) {
@@ -990,6 +1081,7 @@ public final class PrivateSSHAgent: @unchecked Sendable {
         queue.sync {
             idleShutdownWorkItem?.cancel()
             idleShutdownWorkItem = nil
+            pinnedKeyCounts.removeAll()
             terminateAndPurgeSelectorsLocked()
         }
         VaultCrypto.shared.clearCachedKey()
@@ -1022,7 +1114,7 @@ public final class PrivateSSHAgent: @unchecked Sendable {
         }
         let res = await BoundedProcessRunner.runAsync(
             executable: "/usr/bin/ssh-keyscan",
-            arguments: ["-T", "4", "-t", "rsa", "-p", "\(port)", "--", host],
+            arguments: ["-T", "4", "-t", "ed25519,ecdsa,rsa", "-p", "\(port)", "--", host],
             env: ["PATH": "/usr/bin:/bin"],
             timeoutSeconds: 7.0,
             maxStdoutBytes: 65_536,
@@ -1031,6 +1123,7 @@ public final class PrivateSSHAgent: @unchecked Sendable {
         guard res.exitCode == 0 else {
             throw PrivateSSHAgentError.scanFailed(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
         }
+        var seenTypes: Set<String> = []
         var out: [TrustedHostFingerprint] = []
         for rawLine in res.stdout.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1039,9 +1132,10 @@ public final class PrivateSSHAgent: @unchecked Sendable {
             guard parts.count >= 3 else { continue }
             let keyType = String(parts[1])
             let pubB64 = String(parts[2])
-            guard keyType == "ssh-rsa",
+            guard SSHInputValidator.isSupportedHostKeyType(keyType),
                   SSHInputValidator.isSafeKeyType(keyType),
                   SSHInputValidator.isSafePublicKeyBase64(pubB64),
+                  seenTypes.insert(keyType).inserted,
                   let sha = VaultCrypto.sshFingerprintSHA256(publicKeyLine: "\(keyType) \(pubB64)") else { continue }
             out.append(TrustedHostFingerprint(
                 host: host,
@@ -1053,18 +1147,19 @@ public final class PrivateSSHAgent: @unchecked Sendable {
                 trustOrigin: .manualVerified
             ))
         }
+        out.sort { SSHInputValidator.hostKeyTypePriority($0.keyType) < SSHInputValidator.hostKeyTypePriority($1.keyType) }
         if out.isEmpty {
-            throw PrivateSSHAgentError.scanFailed("未扫描到 ssh-rsa 主机公钥（目标不可达、端口错误或主机未启用 RSA）")
+            throw PrivateSSHAgentError.scanFailed("未扫描到受支持的主机公钥（Ed25519 / ECDSA / RSA，目标可能不可达或端口错误）")
         }
         return out
     }
 
-    public func lookupRSAFingerprintInUserKnownHosts(
+    public func lookupHostFingerprintsInUserKnownHosts(
         host: String,
         port: Int,
         isHostKeyAlias: Bool
-    ) async -> TrustedHostFingerprint? {
-        guard SSHInputValidator.isSafeHostOrAlias(host), (1...65535).contains(port) else { return nil }
+    ) async -> [TrustedHostFingerprint] {
+        guard SSHInputValidator.isSafeHostOrAlias(host), (1...65535).contains(port) else { return [] }
         let knownHostsURL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".ssh", isDirectory: true)
             .appendingPathComponent("known_hosts")
@@ -1073,7 +1168,7 @@ public final class PrivateSSHAgent: @unchecked Sendable {
               rv.isRegularFile == true,
               let size = rv.fileSize,
               size > 0 && size <= 4_194_304 else {
-            return nil
+            return []
         }
 
         let target = (isHostKeyAlias || port == 22) ? host : "[\(host)]:\(port)"
@@ -1085,8 +1180,10 @@ public final class PrivateSSHAgent: @unchecked Sendable {
             maxStdoutBytes: 65_536,
             maxStderrBytes: 8_192
         )
-        guard res.exitCode == 0 else { return nil }
+        guard res.exitCode == 0 else { return [] }
 
+        var seenTypes: Set<String> = []
+        var found: [TrustedHostFingerprint] = []
         for rawLine in res.stdout.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("@") { continue }
@@ -1094,12 +1191,14 @@ public final class PrivateSSHAgent: @unchecked Sendable {
             guard parts.count >= 3 else { continue }
             let keyType = String(parts[1])
             let pubB64 = String(parts[2])
-            guard keyType == "ssh-rsa",
+            guard SSHInputValidator.isSupportedHostKeyType(keyType),
+                  SSHInputValidator.isSafeKeyType(keyType),
                   SSHInputValidator.isSafePublicKeyBase64(pubB64),
+                  seenTypes.insert(keyType).inserted,
                   let sha = VaultCrypto.sshFingerprintSHA256(publicKeyLine: "\(keyType) \(pubB64)") else {
                 continue
             }
-            return TrustedHostFingerprint(
+            found.append(TrustedHostFingerprint(
                 host: host,
                 port: port,
                 isHostKeyAlias: isHostKeyAlias,
@@ -1107,9 +1206,22 @@ public final class PrivateSSHAgent: @unchecked Sendable {
                 publicKey: pubB64,
                 fingerprintSHA256: sha,
                 trustOrigin: .manualVerified
-            )
+            ))
         }
-        return nil
+        found.sort { SSHInputValidator.hostKeyTypePriority($0.keyType) < SSHInputValidator.hostKeyTypePriority($1.keyType) }
+        return found
+    }
+
+    public func lookupRSAFingerprintInUserKnownHosts(
+        host: String,
+        port: Int,
+        isHostKeyAlias: Bool
+    ) async -> TrustedHostFingerprint? {
+        await lookupHostFingerprintsInUserKnownHosts(
+            host: host,
+            port: port,
+            isHostKeyAlias: isHostKeyAlias
+        ).first
     }
 
     public struct UserSSHConfigResolution: Sendable {
@@ -1325,12 +1437,13 @@ public enum SSHKeyProvisioner {
         let isAlias = (workingServer.hostKeyAlias?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
         let fpHost = isAlias ? (workingServer.hostKeyAlias ?? workingServer.effectiveHostname) : workingServer.effectiveHostname
         let fpPort = (workingServer.port.map { (1...65535).contains($0) ? $0 : 22 }) ?? 22
-        if let userFP = await PrivateSSHAgent.shared.lookupRSAFingerprintInUserKnownHosts(
+        let userFPs = await PrivateSSHAgent.shared.lookupHostFingerprintsInUserKnownHosts(
             host: fpHost,
             port: fpPort,
             isHostKeyAlias: isAlias
-        ) {
-            _ = try? SSHKeyMigrator.importKnownHostsFingerprints([userFP])
+        )
+        if !userFPs.isEmpty {
+            _ = try? SSHKeyMigrator.importKnownHostsFingerprints(userFPs)
         }
 
         // 2) Deploy zero-script inline `command="/bin/sh -c 'head ...'",restrict` entry (separated by a blank line)
@@ -1654,7 +1767,8 @@ public struct DiscoveredSSHHostCandidate: Identifiable, Sendable {
     public var id: String { server.id }
     public let server: ServerConfig
     public let detectedKeyName: String?
-    public let detectedFingerprint: TrustedHostFingerprint?
+    public let detectedFingerprints: [TrustedHostFingerprint]
+    public var detectedFingerprint: TrustedHostFingerprint? { detectedFingerprints.first }
 }
 
 public enum SSHKeyMigrator {
@@ -1722,7 +1836,7 @@ public enum SSHKeyMigrator {
             let isAlias = (srv.hostKeyAlias?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             let lookupHost = isAlias ? (srv.hostKeyAlias ?? srv.effectiveHostname) : srv.effectiveHostname
             let lookupPort = (srv.port.map { (1...65535).contains($0) ? $0 : 22 }) ?? 22
-            let detectedFP = await PrivateSSHAgent.shared.lookupRSAFingerprintInUserKnownHosts(
+            let detectedFPs = await PrivateSSHAgent.shared.lookupHostFingerprintsInUserKnownHosts(
                 host: lookupHost,
                 port: lookupPort,
                 isHostKeyAlias: isAlias
@@ -1731,7 +1845,7 @@ public enum SSHKeyMigrator {
             results.append(DiscoveredSSHHostCandidate(
                 server: srv,
                 detectedKeyName: keyName,
-                detectedFingerprint: detectedFP
+                detectedFingerprints: detectedFPs
             ))
         }
         return results
@@ -1744,7 +1858,7 @@ public enum SSHKeyMigrator {
 
         var seenNew: Set<String> = []
         var toInsert: [TrustedHostFingerprint] = []
-        for fp in candidates where fp.keyType == "ssh-rsa" {
+        for fp in candidates where SSHInputValidator.isSupportedHostKeyType(fp.keyType) {
             let slot = "\(fp.host)|\(fp.port)|\(fp.isHostKeyAlias ? 1 : 0)|\(fp.keyType)"
             if !existingSlots.contains(slot), seenNew.insert(slot).inserted {
                 toInsert.append(fp)

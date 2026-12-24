@@ -22,6 +22,7 @@ jobs:
   build-and-release:
     name: Build & Publish Release (macOS arm64)
     runs-on: macos-26
+    timeout-minutes: 20
     steps:
       - name: Checkout repository with full history & tags
         uses: actions/checkout@v4
@@ -86,11 +87,12 @@ jobs:
             fi
           fi
 
+          PREV_TAG="$(git tag --merged HEAD -l 'v[0-9]*.[0-9]*.[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -Fxv "${NEXT_VER}" | sort -V | tail -n 1 || true)"
           echo "skip=false" >> "$GITHUB_OUTPUT"
           echo "version=${NEXT_VER}" >> "$GITHUB_OUTPUT"
           echo "short_version=${NEXT_VER#v}" >> "$GITHUB_OUTPUT"
-          echo "prev_tag=${LATEST_TAG}" >> "$GITHUB_OUTPUT"
-          echo "Computed release version: ${NEXT_VER} (previous tag: ${LATEST_TAG:-none})"
+          echo "prev_tag=${PREV_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Computed release version: ${NEXT_VER} (previous tag: ${PREV_TAG:-none})"
 
       - name: Build Glass Monitor.app (Ad-hoc)
         if: steps.meta.outputs.skip != 'true'

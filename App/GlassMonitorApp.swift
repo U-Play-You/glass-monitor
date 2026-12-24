@@ -175,6 +175,65 @@ final class GlassMonitorViewModel: ObservableObject {
         refreshNow()
     }
 
+    func syncServersMetadata(_ updatedServers: [ServerConfig]) {
+        self.servers = updatedServers
+    }
+
+    func recalculateSnapshotTrafficFromDatabase() {
+        guard !snapshot.isDemo else { return }
+        let activeServers = servers.filter(\.enabled)
+        let byId = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0) })
+        let updatedNodes: [ServerMetrics] = snapshot.nodes.map { n in
+            let resetDay = byId[n.id]?.billingResetDay ?? n.billingResetDay
+            let freshGB = MonitorDatabase.shared.queryCycleTrafficGB(
+                serverId: n.id,
+                resetDay: resetDay,
+                mode: settings.trafficMode
+            )
+            return ServerMetrics(
+                id: n.id,
+                name: n.name,
+                shortName: n.shortName,
+                sshHost: n.sshHost,
+                status: n.status,
+                cpuPercent: n.cpuPercent,
+                memPercent: n.memPercent,
+                uploadBytesPerSec: n.uploadBytesPerSec,
+                downloadBytesPerSec: n.downloadBytesPerSec,
+                uptimeSeconds: n.uptimeSeconds,
+                cycleTrafficGB: freshGB,
+                quotaLimitGB: n.quotaLimitGB,
+                billingResetDay: resetDay,
+                latencyMs: n.latencyMs,
+                tempCelsius: n.tempCelsius,
+                isCore: n.isCore,
+                errorMessage: n.errorMessage
+            )
+        }
+        let quotas: [QuotaSummary] = activeServers.compactMap { cfg in
+            guard cfg.showQuotaRing,
+                  let lim = cfg.monthlyQuotaGB, lim.isFinite, lim > 0,
+                  let node = updatedNodes.first(where: { $0.id == cfg.id }) else { return nil }
+            return QuotaSummary(
+                id: cfg.id,
+                label: "\(cfg.name) 流量配额",
+                shortLabel: "\(cfg.name) (\(cfg.billingResetDay)日)",
+                usedGB: node.cycleTrafficGB,
+                limitGB: lim
+            )
+        }
+        let next = MonitorSnapshot(
+            nodes: updatedNodes,
+            quotas: quotas,
+            updatedAt: snapshot.updatedAt,
+            isDemo: false,
+            refreshCount: snapshot.refreshCount
+        )
+        self.snapshot = next
+        MonitorDatabase.shared.saveCachedSnapshot(next)
+        onSnapshotUpdated?()
+    }
+
     func setRefreshInterval(_ interval: RefreshInterval) {
         settings.refreshInterval = interval
         try? MonitorDatabase.shared.saveSettings(settings)
@@ -544,6 +603,15 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
         vm.onOpenMainInterfaceReady = { [weak self] in
             self?.openMainInterface()
         }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.ensurePanelVisibleOnConnectedScreens()
+            }
+        }
         setupPanel()
         vm.startAfterLaunch(openMainOnReady: !shouldStartSilently)
     }
@@ -622,9 +690,33 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
         return CGPoint(x: visible.maxX - size.width - 24, y: visible.maxY - size.height - 24)
     }
 
+    private func clampedOrigin(_ candidate: CGPoint, for size: CGSize) -> CGPoint {
+        let rect = NSRect(origin: candidate, size: size)
+        let isVisibleOnAnyScreen = NSScreen.screens.contains { screen in
+            let inter = screen.visibleFrame.intersection(rect)
+            return !inter.isNull
+                && inter.width >= min(80, size.width * 0.4)
+                && inter.height >= min(48, size.height * 0.4)
+        }
+        if isVisibleOnAnyScreen {
+            return candidate
+        }
+        let fallback = defaultOrigin(for: size)
+        DesktopPrefs.savedOrigin = fallback
+        return fallback
+    }
+
+    private func ensurePanelVisibleOnConnectedScreens() {
+        guard let panel else { return }
+        let safe = clampedOrigin(panel.frame.origin, for: panel.frame.size)
+        if abs(safe.x - panel.frame.origin.x) >= 1 || abs(safe.y - panel.frame.origin.y) >= 1 {
+            panel.setFrameOrigin(safe)
+        }
+    }
+
     private func setupPanel() {
         let size = currentTargetSize()
-        let origin = DesktopPrefs.savedOrigin ?? defaultOrigin(for: size)
+        let origin = DesktopPrefs.savedOrigin.map { clampedOrigin($0, for: size) } ?? defaultOrigin(for: size)
         let p = DesktopGlassPanel(
             contentRect: NSRect(origin: origin, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -900,7 +992,7 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
                     ordered[i].sortOrder = i
                     ordered[i].isCore = i < 4
                 }
-                let candidateFPs = selectedItems.compactMap(\.detectedFingerprint)
+                let candidateFPs = selectedItems.flatMap(\.detectedFingerprints)
                 let snapshotList = ordered
                 Task { [weak self] in
                     guard let self else { return }
@@ -947,7 +1039,7 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
 
                     if openSettingsAfter || seFailed > 0 {
                         self.openSettingsWindow()
-                        self.settingsEditor?.statusMessage = "已导入 \(finalServers.count) 台主机、自动部署 \(seDeployed) 台 SE 受限密钥（\(seFailed) 台待重试）、导入 \(importedFPs) 条 RSA 指纹"
+                        self.settingsEditor?.statusMessage = "已导入 \(finalServers.count) 台主机、自动部署 \(seDeployed) 台 SE 受限密钥（\(seFailed) 台待重试）、导入 \(importedFPs) 条主机指纹"
                     } else {
                         self.syncActivationPolicyAfterWindowClose()
                     }
@@ -1011,6 +1103,12 @@ final class GlassMonitorController: NSObject, NSApplicationDelegate, NSWindowDel
             if let win = self?.settingsWindow {
                 self?.presentWindowOnActiveSpace(win)
             }
+        }
+        editor.onServersMutatedInPlace = { [weak self] latestServers in
+            self?.vm.syncServersMetadata(latestServers)
+        }
+        editor.onTrafficReset = { [weak self] in
+            self?.vm.recalculateSnapshotTrafficFromDatabase()
         }
         self.settingsEditor = editor
 
